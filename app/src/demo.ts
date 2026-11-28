@@ -56,7 +56,7 @@ let accounts: AccountView[] = [];
 let keep: Keep = 'month';
 
 // Уведомления и трей (в демо — как на компьютере).
-let background = { notify: true, tray: true as boolean | null };
+let background = { notify: true, tray: true as boolean | null, autostart: false as boolean | null };
 
 // Отложенные и письма на потом (в приложении — записи kit на всех устройствах).
 let snoozes: Snooze[] = [];
@@ -309,7 +309,8 @@ export const demo: Api = {
   plans: async () => ({ snoozes, laters }),
   backgroundGet: async () => background,
   backgroundSet: async (change) => {
-    background = { notify: change.notify ?? background.notify, tray: change.tray ?? background.tray };
+    const tray = change.tray ?? background.tray;
+    background = { notify: change.notify ?? background.notify, tray, autostart: tray === false ? false : (change.autostart ?? background.autostart) };
     return background;
   },
   boxFolders: async () =>

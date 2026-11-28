@@ -40,3 +40,5 @@ tauri-plugin-barcode-scanner = "2"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # Второй запуск открывает уже работающее окно.
 tauri-plugin-single-instance = "2"
+# «Запускаться вместе с компьютером» — сразу в трей (как в «Кармане»).
+tauri-plugin-autostart = "2"

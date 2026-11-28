@@ -163,7 +163,9 @@ pub(crate) fn show_main(app: &tauri::AppHandle) {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])));
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init()).plugin(tauri_plugin_barcode_scanner::init());
     builder
@@ -199,6 +201,14 @@ pub fn run() {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => eprintln!("значок в трее не появился: {e}"),
                 Err(_) => eprintln!("значок в трее не появился: нет библиотеки значков"),
+            }
+            // Запуск вместе с компьютером — сразу в трей, без окна (если значок в трее есть).
+            #[cfg(desktop)]
+            if std::env::args().any(|a| a == "--hidden") && background::keep_running(app.handle()) {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                    background::on_focus(false);
+                }
             }
             Ok(())
         })

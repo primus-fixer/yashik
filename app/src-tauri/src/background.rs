@@ -155,16 +155,30 @@ pub struct Background {
     notify: bool,
     /// Только компьютер: закрытое окно остаётся в трее.
     tray: Option<bool>,
+    /// Только компьютер: запускаться вместе с ним — сразу в трей.
+    autostart: Option<bool>,
+}
+
+#[allow(unused_variables)]
+fn autostart_on(app: &AppHandle) -> Option<bool> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        Some(app.autolaunch().is_enabled().unwrap_or(false))
+    }
+    #[cfg(mobile)]
+    None
 }
 
 #[tauri::command]
-pub fn background_get(state: State<'_, AppState>) -> Background {
-    Background { notify: on(&state, NOTIFY), tray: cfg!(desktop).then(|| on(&state, BACKGROUND)) }
+pub fn background_get(app: AppHandle, state: State<'_, AppState>) -> Background {
+    Background { notify: on(&state, NOTIFY), tray: cfg!(desktop).then(|| on(&state, BACKGROUND)), autostart: autostart_on(&app) }
 }
 
-/// Включить или выключить уведомления (на телефоне — спросить разрешение) и работу в трее.
+/// Включить или выключить уведомления (на телефоне — спросить разрешение), работу в трее и запуск вместе
+/// с компьютером (без работы в трее он бессмыслен — выключается вместе с ней).
 #[tauri::command]
-pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option<bool>, tray: Option<bool>) -> Res<Background> {
+pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option<bool>, tray: Option<bool>, autostart: Option<bool>) -> Res<Background> {
     if let Some(n) = notify {
         if n {
             #[cfg(mobile)]
@@ -180,8 +194,19 @@ pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option
     if let Some(t) = tray {
         state.store()?.set_meta(BACKGROUND, if t { "on" } else { "off" }).map_err(err)?;
     }
-    let _ = &app;
-    Ok(background_get(state))
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let auto = app.autolaunch();
+        if tray == Some(false) || autostart == Some(false) {
+            let _ = auto.disable();
+        } else if autostart == Some(true) {
+            auto.enable().map_err(|e| format!("Не получилось включить запуск вместе с компьютером: {e}"))?;
+        }
+    }
+    #[cfg(mobile)]
+    let _ = autostart;
+    Ok(background_get(app, state))
 }
 
 #[cfg(test)]

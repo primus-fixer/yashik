@@ -11,7 +11,7 @@ export default function BackgroundSection({ toast }: { toast: (text: string) => 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const set = (change: { notify?: boolean; tray?: boolean }) => api.backgroundSet(change).then(setB, (e) => toast(message(e)));
+  const set = (change: { notify?: boolean; tray?: boolean; autostart?: boolean }) => api.backgroundSet(change).then(setB, (e) => toast(message(e)));
 
   return (
     <Cut id="background" title="Уведомления" hint={b ? (b.notify ? 'включены' : 'выключены') : undefined}>
@@ -28,6 +28,15 @@ export default function BackgroundSection({ toast }: { toast: (text: string) => 
           <span className="row-label">
             <span>Работать в фоне</span>
             <span className="small muted">Закрытое окно остаётся значком рядом с часами: почта проверяется, уведомления приходят. Выйти — из меню значка.</span>
+          </span>
+        </label>
+      )}
+      {b?.autostart != null && b.tray && (
+        <label className="cloud-check">
+          <input type="checkbox" role="switch" aria-label="Запускаться вместе с компьютером" checked={b.autostart} onChange={(e) => set({ autostart: e.target.checked })} />
+          <span className="row-label">
+            <span>Запускаться вместе с компьютером</span>
+            <span className="small muted">Сразу значком в трее, без окна: почта проверяется с самого включения.</span>
           </span>
         </label>
       )}

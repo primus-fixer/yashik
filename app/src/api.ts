@@ -48,8 +48,8 @@ export type Snooze = { account: string; message_id: string; folder: string; back
 export type Later = { account: string; message_id: string; at: number; device: string; drafts: string; sent: string | null; subject: string };
 export type Plans = { snoozes: Snooze[]; laters: Later[] };
 
-/** Работа в фоне: уведомления о новых письмах; tray — только на компьютере (иначе null). */
-export type Background = { notify: boolean; tray: boolean | null };
+/** Работа в фоне: уведомления о новых письмах; tray и autostart — только на компьютере (иначе null). */
+export type Background = { notify: boolean; tray: boolean | null; autostart: boolean | null };
 
 /** Своя папка ящика: имя на сервере и для экрана, сколько писем и непрочитанных. */
 export type BoxFolder = { email: string; account: string; name: string; title: string; role: string; total: number; unread: number };
@@ -176,7 +176,7 @@ const real = {
   plans: () => call<Plans>('plans'),
   boxFolders: () => call<BoxFolder[]>('box_folders'),
   backgroundGet: () => call<Background>('background_get'),
-  backgroundSet: (change: { notify?: boolean; tray?: boolean }) => call<Background>('background_set', change),
+  backgroundSet: (change: { notify?: boolean; tray?: boolean; autostart?: boolean }) => call<Background>('background_set', change),
   letterLink: (url: string) => call<void>('letter_link', { url }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
   letterDelete: (id: number) => call<void>('letter_delete', { id }),
