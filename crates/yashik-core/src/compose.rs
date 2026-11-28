@@ -103,6 +103,19 @@ pub struct Built {
 
 /// Собрать письмо. `for_send` — для отправки: без заголовка «Скрытая копия» и только с получателями.
 pub fn build(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], for_send: bool, date: i64) -> Result<Built, String> {
+    build_with(account, d, files, for_send, date, new_message_id(account))
+}
+
+/// Письмо для отправки и его копия для «Отправленных» (со скрытой копией) — с одним Message-ID и датой:
+/// ответы на письмо найдут копию, а проверка «положил ли сервер копию сам» узнает её.
+pub fn build_both(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], date: i64) -> Result<(Built, Vec<u8>), String> {
+    let id = new_message_id(account);
+    let send = build_with(account, d, files, true, date, id.clone())?;
+    let copy = build_with(account, d, files, false, date, id)?.raw;
+    Ok((send, copy))
+}
+
+fn build_with(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], for_send: bool, date: i64, message_id: String) -> Result<Built, String> {
     let to = parse_addresses(&d.to)?;
     let cc = parse_addresses(&d.cc)?;
     let bcc = parse_addresses(&d.bcc)?;
@@ -110,7 +123,6 @@ pub fn build(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], 
         return Err("Кому отправить? Впишите адрес".into());
     }
     let list = |people: &[Person]| -> Vec<(String, String)> { people.iter().map(|p| (p.name.clone(), p.addr.clone())).collect() };
-    let message_id = new_message_id(account);
     let mut m = mail_builder::MessageBuilder::new()
         .from((account.name.clone(), account.email.clone()))
         .subject(d.subject.trim().to_string())
@@ -342,6 +354,17 @@ mod tests {
         assert_eq!(f.subject, "Fwd: Re: Plan");
         assert!(f.to.is_empty() && f.forward == Some(7));
         assert!(f.body.contains("От: Юлия <julia@example.com>") && f.body.contains("Line one"));
+    }
+
+    #[test]
+    fn sent_letter_and_its_copy_share_the_message_id() {
+        let d = Draft { to: "julia@example.com".into(), bcc: "secret@example.com".into(), subject: "Копия".into(), body: "текст".into(), ..Default::default() };
+        let (send, copy) = build_both(&me(), &d, &[], 1_763_442_000).unwrap();
+        let copy = letter::parse(&copy, false);
+        assert_eq!(copy.message_id.as_deref(), Some(send.message_id.as_str()));
+        // Скрытая копия — только в копии для «Отправленных», в письме, которое уходит, её нет.
+        assert_eq!(copy.bcc.len(), 1);
+        assert!(letter::parse(&send.raw, false).bcc.is_empty());
     }
 
     /// Отправка на настоящий SMTP-сервер: aiosmtpd (`pip install aiosmtpd`), письма — в папку maildir.

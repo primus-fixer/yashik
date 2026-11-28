@@ -230,7 +230,7 @@ async fn drop_replaced(state: &AppState, draft: &Draft) {
 #[tauri::command]
 pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<()> {
     let (account, files) = prepare(&state, &draft).await?;
-    let built = compose::build(&account, &draft, &files, true, now())?;
+    let (built, copy) = compose::build_both(&account, &draft, &files, now())?;
     compose::send(&account, &built).await.map_err(|e| e.to_string())?;
     // Дальше — не страшно, если не получится: письмо уже ушло.
     let sent = maildb::folder_with_role(state.store()?.conn(), &draft.account, Role::Sent).ok().flatten();
@@ -238,7 +238,6 @@ pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, dra
         if let Some(sent) = sent {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             if let Ok(false) = remote::has_message_id(&mut s, &account.imap, &sent, &built.message_id).await {
-                let copy = compose::build(&account, &draft, &files, false, now()).map(|b| b.raw).unwrap_or(built.raw.clone());
                 let _ = remote::append(&mut s, &account.imap, &sent, "(\\Seen)", &copy).await;
             }
         }
