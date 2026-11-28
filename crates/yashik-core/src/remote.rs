@@ -75,10 +75,25 @@ pub async fn move_to<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut S
 
 /// Есть ли в папке письмо с таким Message-ID (без угловых скобок).
 pub async fn has_message_id<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, message_id: &str) -> Result<bool, Error> {
+    Ok(!find_message_id(s, server, folder, message_id).await?.is_empty())
+}
+
+/// Номера писем папки с таким Message-ID (без угловых скобок).
+pub async fn find_message_id<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, message_id: &str) -> Result<Vec<u32>, Error> {
     timed(server, s.examine(folder), failed(server, "папка не открылась")).await?;
     let id = message_id.replace(['"', '\\', '\r', '\n'], "");
     let found = timed(server, s.uid_search(format!("HEADER Message-ID \"{id}\"")), failed(server, "поиск не удался")).await?;
-    Ok(!found.is_empty())
+    let mut uids: Vec<u32> = found.into_iter().collect();
+    uids.sort_unstable();
+    Ok(uids)
+}
+
+/// Создать папку («Отложенные»). Уже есть — не ошибка. `name` — в modified UTF-7.
+pub async fn create_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, name: &str) -> Result<(), Error> {
+    match timed(server, s.create(name), failed(server, "папка не создалась")).await {
+        Err(Error::Other(_)) => Ok(()),
+        other => other,
+    }
 }
 
 /// Строка для поиска IMAP: латиница — в кавычках, остальное — литералом без ожидания ответа сервера

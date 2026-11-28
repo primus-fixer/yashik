@@ -9,7 +9,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use yashik_core::account::{self, Account, Provider};
 use yashik_core::mailsync::Options;
-use yashik_core::{maildb, mailsync, queue};
+use yashik_core::{later, maildb, mailsync, queue};
 
 /// Ящик для экрана — без пароля.
 #[derive(Serialize)]
@@ -202,13 +202,20 @@ impl Mail {
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut full = true;
+        let mut last_full = 0;
         loop {
-            run(&app, full).await;
+            if run(&app, full).await {
+                last_full = now();
+            }
             let mail = app.state::<Mail>();
+            // Проснуться к ближайшему сроку («отложить», «отправить позже»), но не реже, чем раз в 5 минут.
+            let soon = app.state::<AppState>().store().ok().and_then(|st| later::next_wake(&st));
+            let every = EVERY.as_secs() as i64;
+            let wait = soon.map_or(every, |t| (t - now()).clamp(1, every));
             full = tokio::select! {
                 _ = mail.wake.notified() => true,
                 _ = mail.jobs.notified() => false,
-                _ = tokio::time::sleep(EVERY) => true,
+                _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => now() - last_full >= every,
             };
         }
     });
@@ -236,12 +243,12 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Проход по ящикам: сначала очередь действий, потом (`full`) загрузка писем. Пока приложение
-/// заблокировано, ничего не делается.
-async fn run(app: &AppHandle, full: bool) {
+/// Проход по ящикам: наступившие сроки «отложить» и «отправить позже», очередь действий, потом (`full`)
+/// загрузка писем. Пока приложение заблокировано, ничего не делается. Возвращает, была ли загрузка писем.
+async fn run(app: &AppHandle, full: bool) -> bool {
     let state = app.state::<AppState>();
     let accounts: Vec<Account> = {
-        let Ok(mut st) = state.store() else { return };
+        let Ok(mut st) = state.store() else { return false };
         let accounts: Vec<Account> = st.list(account::KIND).unwrap_or_default();
         // Ящик отключили на другом устройстве — его письма здесь больше не нужны.
         let keep: Vec<String> = accounts.iter().map(|a| account::id_of(&a.email)).collect();
@@ -251,10 +258,13 @@ async fn run(app: &AppHandle, full: bool) {
         accounts
     };
     if accounts.is_empty() {
-        return;
+        return false;
     }
     let mail = app.state::<Mail>();
     let store = state.store.clone();
+    // Срок наступил — дела в очередь; вернувшееся письмо сразу видно: загрузка писем после очереди.
+    let due = state.store().ok().map(|mut st| later::due(&mut st, now()).unwrap_or(0)).unwrap_or(0);
+    let full = full || due > 0;
     let waiting = || state.store().ok().and_then(|st| queue::waiting(st.conn()).ok()).unwrap_or_default();
     // Очередь — у ящиков, где в ней что-то есть.
     let busy: Vec<String> = state.store().ok().and_then(|st| queue::accounts(st.conn()).ok()).unwrap_or_default();
@@ -270,7 +280,7 @@ async fn run(app: &AppHandle, full: bool) {
             s.waiting = w;
             s.refused.extend(refused);
         });
-        return;
+        return false;
     }
     mail.update(app, |s| {
         s.running = true;
@@ -298,6 +308,20 @@ async fn run(app: &AppHandle, full: bool) {
         s.errors = errors;
         s.waiting = w;
     });
+    true
+}
+
+/// Отложенные письма и письма на потом — экраны отмечают их в списках.
+#[derive(Serialize)]
+pub struct Plans {
+    snoozes: Vec<later::Snooze>,
+    laters: Vec<later::Later>,
+}
+
+#[tauri::command]
+pub fn plans(state: State<'_, AppState>) -> Res<Plans> {
+    let st = state.store()?;
+    Ok(Plans { snoozes: later::snoozes(&st), laters: later::laters(&st) })
 }
 
 /// Хранение на устройстве: сколько писем целиком и сколько места занимает почта.
@@ -390,6 +414,22 @@ pub async fn messages_server(state: State<'_, AppState>, place: Where, query: St
     let st = state.store()?;
     let rows = maildb::list_filtered(st.conn(), &maildb::Place::Ids(ids), "", &maildb::Filter { everywhere: false, ..filter }, None, 200).map_err(err)?.rows;
     Ok(ServerFound { rows, failed })
+}
+
+/// Свои папки ящиков для экрана «Папки»: адрес ящика вместо его номера.
+#[derive(Serialize)]
+pub struct BoxView {
+    email: String,
+    #[serde(flatten)]
+    folder: maildb::BoxFolder,
+}
+
+#[tauri::command]
+pub fn box_folders(state: State<'_, AppState>) -> Res<Vec<BoxView>> {
+    let st = state.store()?;
+    let accounts: Vec<Account> = st.list(account::KIND).map_err(err)?;
+    let email = |id: &str| accounts.iter().find(|a| account::id_of(&a.email) == id).map_or_else(|| id.to_string(), |a| a.email.clone());
+    Ok(maildb::box_folders(st.conn()).map_err(err)?.into_iter().map(|f| BoxView { email: email(&f.account), folder: f }).collect())
 }
 
 /// Непрочитанные по общим папкам — для меню.

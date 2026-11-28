@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LockScreen, PinFlow, applyTheme, store, stored, type PinMode, type ThemeMode } from '@primus-fixer/kit/ui';
-import { api, LOCKED, message, type Draft, type LockStatus, type MailStatus, type MessageRow } from './api';
+import { api, LOCKED, message, type Draft, type Later, type LockStatus, type MailStatus, type MessageRow } from './api';
 import { Icon, NAME, NAME_ACC } from './ui';
 import { FOLDERS, type FolderId } from './folders';
 import Compose from './screens/Compose';
@@ -9,7 +9,13 @@ import Letter from './screens/Letter';
 import Folders from './screens/Folders';
 import Settings from './screens/Settings';
 
-export type Route = { name: 'folder'; id: FolderId } | { name: 'folders' } | { name: 'settings' } | { name: 'letter'; id: number } | { name: 'compose'; draft: Draft };
+export type Route =
+  | { name: 'folder'; id: FolderId }
+  | { name: 'box'; account: string; folder: string; title: string }
+  | { name: 'folders' }
+  | { name: 'settings' }
+  | { name: 'letter'; id: number }
+  | { name: 'compose'; draft: Draft; planned?: Later | null };
 
 export type Nav = {
   go: (r: Route) => void;
@@ -33,7 +39,7 @@ const TABS: { id: Tab; route: Route; label: string; icon: string }[] = [
   { id: 'folders', route: { name: 'folders' }, label: 'Папки', icon: 'folder' },
   { id: 'settings', route: { name: 'settings' }, label: 'Настройки', icon: 'settings' },
 ];
-const tabOf = (r: Route): Tab => (r.name === 'folder' ? (r.id === 'inbox' ? 'inbox' : 'folders') : r.name === 'folders' || r.name === 'settings' ? r.name : 'inbox');
+const tabOf = (r: Route): Tab => (r.name === 'folder' ? (r.id === 'inbox' ? 'inbox' : 'folders') : r.name === 'box' ? 'folders' : r.name === 'folders' || r.name === 'settings' ? r.name : 'inbox');
 const same = (a: Route, b: Route) => a.name === b.name && (a.name !== 'folder' || (b.name === 'folder' && a.id === b.id));
 
 function useWide(): boolean {
@@ -244,12 +250,17 @@ export default function App() {
   };
   /** Письмо из списка: черновик — продолжить писать, остальные — прочитать. */
   const open = (row: MessageRow, role: string) => {
-    if (role === 'drafts') api.composeDraft(row.id).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)));
+    // Черновик, запланированный «отправить позже», открывается с этим сроком — его можно отменить.
+    if (role === 'drafts')
+      Promise.all([api.composeDraft(row.id), api.plans()]).then(
+        ([draft, plans]) => nav.go({ name: 'compose', draft, planned: plans.laters.find((l) => l.message_id === row.message_id) ?? null }),
+        (e) => setToast(message(e)),
+      );
     else nav.go({ name: 'letter', id: row.id });
   };
   // Меню и нижняя панель подсвечивают раздел, из которого открыли письмо.
   const base = route.name === 'letter' || route.name === 'compose' ? (history[0] ?? INBOX) : route;
-  const showFab = !wide && (route.name === 'folder' || route.name === 'folders');
+  const showFab = !wide && (route.name === 'folder' || route.name === 'folders' || route.name === 'box');
 
   let body;
   if (!ready) body = <p className="muted">Открываю…</p>;
@@ -257,7 +268,8 @@ export default function App() {
     body = (
       <Settings scheme={scheme} setScheme={setScheme} mode={mode} setMode={setMode} nav={nav} security={security} onSynced={() => setSynced((n) => n + 1)} synced={synced} onAccounts={() => setAccountsRev((n) => n + 1)} />
     );
-  else if (route.name === 'folders') body = <Folders wide={wide} onOpen={(id) => nav.go({ name: 'folder', id })} />;
+  else if (route.name === 'folders')
+    body = <Folders wide={wide} accounts={accounts} synced={synced} mailRev={mailRev} onOpen={(id) => nav.go({ name: 'folder', id })} onOpenBox={(account, folder, title) => nav.go({ name: 'box', account, folder, title })} />;
   else if (route.name === 'letter')
     body = (
       <Letter
@@ -266,14 +278,30 @@ export default function App() {
         several={accounts > 1}
         onBack={nav.back}
         onCompose={(mode, lid) => api.composeReply(lid, mode).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)))}
-        onDeleted={() => {
-          setToast('Письмо удалено');
+        onGone={(text) => {
+          setToast(text);
           nav.back();
         }}
         toast={setToast}
       />
     );
-  else if (route.name === 'compose') body = <Compose draft={route.draft} onClose={nav.back} toast={setToast} />;
+  else if (route.name === 'compose') body = <Compose draft={route.draft} planned={route.planned ?? null} onClose={nav.back} toast={setToast} />;
+  else if (route.name === 'box')
+    body = (
+      <Folder
+        key={`${route.account}/${route.folder}`}
+        id="inbox"
+        box={{ account: route.account, name: route.folder, title: route.title }}
+        synced={synced}
+        accounts={accounts}
+        mail={mail}
+        mailRev={mailRev}
+        onConnect={connect}
+        onBack={() => (history.length ? nav.back() : goTop({ name: 'folders' }))}
+        onOpen={open}
+        toast={setToast}
+      />
+    );
   else {
     // На телефоне все папки, кроме «Входящих», открываются из «Папок» — у них сверху «Назад».
     const back = !wide && route.id !== 'inbox' ? () => (history.length ? nav.back() : goTop({ name: 'folders' })) : undefined;

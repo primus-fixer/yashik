@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, message, type AccountView, type Draft, type Person } from '../api';
+import { api, message, type AccountView, type Draft, type Later, type Person } from '../api';
 import { Header } from '../ui';
+import When, { whenText } from './When';
 
 type Props = {
   draft: Draft;
+  /** Черновик запланирован «отправить позже» — показать срок и дать отменить. */
+  planned: Later | null;
   onClose: () => void;
   toast: (text: string) => void;
 };
@@ -68,11 +71,13 @@ function Addresses({ label, value, onChange, disabled, autoFocus }: { label: str
 }
 
 /** Новое письмо, ответ или пересылка: от какого ящика, кому, тема, текст. Простой текст; оформление — позже. */
-export default function Compose({ draft, onClose, toast }: Props) {
+export default function Compose({ draft, planned: plannedAt, onClose, toast }: Props) {
+  const [planned, setPlanned] = useState<Later | null>(plannedAt);
+  const [picking, setPicking] = useState(false);
   const [d, setD] = useState<Draft>(draft);
   const [accounts, setAccounts] = useState<AccountView[]>([]);
   const [more, setMore] = useState(!!(draft.cc || draft.bcc));
-  const [busy, setBusy] = useState<'send' | 'save' | null>(null);
+  const [busy, setBusy] = useState<'send' | 'save' | 'later' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const body = useRef<HTMLTextAreaElement>(null);
 
@@ -101,10 +106,42 @@ export default function Compose({ draft, onClose, toast }: Props) {
       .finally(() => setBusy(null));
   };
 
+  const later = (at: number) => {
+    setBusy('later');
+    setError(null);
+    api
+      .composeSendLater(d, at)
+      .then(() => {
+        toast(`Письмо отправится ${whenText(at)}`);
+        onClose();
+      })
+      .catch((e) => setError(message(e)))
+      .finally(() => setBusy(null));
+  };
+
+  const cancelPlan = () => {
+    if (!planned) return;
+    api.laterCancel(planned.account, planned.message_id).then(
+      () => {
+        setPlanned(null);
+        toast('Отправка отменена — письмо осталось в черновиках');
+      },
+      (e) => setError(message(e)),
+    );
+  };
+
   const locked = busy !== null;
   return (
     <div className="stack compose">
       <Header title={title} onBack={onClose} backLabel="Закрыть" />
+      {planned && (
+        <div className="letter-images">
+          <span className="small muted">Письмо отправится {whenText(planned.at)} — с любого вашего устройства.</span>
+          <button type="button" className="link-btn" onClick={cancelPlan}>
+            Отменить отправку
+          </button>
+        </div>
+      )}
       <form
         className="stack-s"
         onSubmit={(e) => {
@@ -149,6 +186,9 @@ export default function Compose({ draft, onClose, toast }: Props) {
           <button type="submit" className="btn primary small" disabled={locked}>
             {busy === 'send' ? 'Отправляю…' : 'Отправить'}
           </button>
+          <button type="button" className="btn line small" disabled={locked} aria-expanded={picking} onClick={() => setPicking(!picking)}>
+            {busy === 'later' ? 'Планирую…' : 'Позже'}
+          </button>
           <button type="button" className="btn line small" disabled={locked} onClick={() => run('save')}>
             {busy === 'save' ? 'Сохраняю…' : 'В черновики'}
           </button>
@@ -156,6 +196,7 @@ export default function Compose({ draft, onClose, toast }: Props) {
             Отмена
           </button>
         </div>
+        {picking && <When title="Отправить письмо" busy={locked} onCancel={() => setPicking(false)} onPick={later} />}
       </form>
     </div>
   );

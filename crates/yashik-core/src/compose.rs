@@ -249,6 +249,25 @@ pub fn from_draft(letter: &Letter, account: &Account, id: i64) -> Draft {
     }
 }
 
+/// Письмо без заголовка «Скрытая копия» — так его можно отправлять из черновика, не раскрывая скрытых
+/// получателей. Строки продолжения заголовка (с пробела) уходят вместе с ним.
+pub fn without_bcc(raw: &[u8]) -> Vec<u8> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 2).or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| p + 1)).unwrap_or(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    let mut skipping = false;
+    for line in raw[..end].split_inclusive(|b| *b == b'\n') {
+        let continuation = line.first().is_some_and(|b| *b == b' ' || *b == b'\t');
+        if !continuation {
+            skipping = line.len() >= 4 && line[..4].eq_ignore_ascii_case(b"bcc:");
+        }
+        if !skipping {
+            out.extend_from_slice(line);
+        }
+    }
+    out.extend_from_slice(&raw[end..]);
+    out
+}
+
 /// Отправить через SMTP: TLS сразу, вход по паролю приложения.
 pub async fn send(account: &Account, built: &Built) -> Result<(), Error> {
     let transport = AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp.host)
@@ -359,6 +378,18 @@ mod tests {
         assert_eq!(f.subject, "Fwd: Re: Plan");
         assert!(f.to.is_empty() && f.forward == Some(7));
         assert!(f.body.contains("От: Юлия <julia@example.com>") && f.body.contains("Line one"));
+    }
+
+    #[test]
+    fn bcc_is_removed_before_sending_a_draft() {
+        let d = Draft { to: "julia@example.com".into(), bcc: "Тайный Получатель <secret@example.com>, other@example.com".into(), subject: "Тема".into(), body: "текст".into(), ..Default::default() };
+        let (_, copy) = build_both(&me(), &d, &[], 1_763_442_000).unwrap();
+        assert_eq!(letter::parse(&copy, false).bcc.len(), 2);
+        let clean = without_bcc(&copy);
+        let l = letter::parse(&clean, false);
+        assert!(l.bcc.is_empty());
+        assert_eq!((l.subject.as_str(), l.to.len(), l.text.as_str()), ("Тема", 1, "текст"));
+        assert!(!String::from_utf8_lossy(&clean).contains("secret@example.com"));
     }
 
     #[test]

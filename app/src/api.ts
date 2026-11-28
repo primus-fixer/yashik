@@ -38,7 +38,18 @@ export type MessageRow = {
   /** Папка письма: назначение (inbox, sent…) и название — для поиска «везде». */
   role: string;
   place: string;
+  /** По нему у строки видно, что письмо отложено или запланировано. */
+  message_id: string | null;
 };
+
+/** Отложенное письмо: вернётся в back_to в until (секунды Unix). */
+export type Snooze = { account: string; message_id: string; folder: string; back_to: string; until: number; subject: string };
+/** Письмо на потом: отправится в at. */
+export type Later = { account: string; message_id: string; at: number; device: string; drafts: string; sent: string | null; subject: string };
+export type Plans = { snoozes: Snooze[]; laters: Later[] };
+
+/** Своя папка ящика: имя на сервере и для экрана, сколько писем и непрочитанных. */
+export type BoxFolder = { email: string; account: string; name: string; title: string; role: string; total: number; unread: number };
 
 /** Фильтры списка и поиска: везде (кроме «Спама» и «Корзины»), непрочитанные, важные, с вложениями, новее since. */
 export type Filter = { everywhere?: boolean; unread?: boolean; flagged?: boolean; attachments?: boolean; since?: number | null };
@@ -153,6 +164,14 @@ const real = {
   // Письмо: открыть, ссылки, вложения, удалить, отметки.
   threadOpen: (id: number) => call<ThreadLetter[]>('thread_open', { id }),
   letterOpen: (id: number, images: boolean) => call<LetterView>('letter_open', { id, images }),
+  /** Отложить до until (секунды Unix); вернуть сейчас. */
+  letterSnooze: (id: number, until: number) => call<void>('letter_snooze', { id, until }),
+  letterUnsnooze: (account: string, messageId: string) => call<void>('letter_unsnooze', { account, messageId }),
+  /** Отправить позже — в at; отменить. */
+  composeSendLater: (draft: Draft, at: number) => call<number>('compose_send_later', { draft, at }),
+  laterCancel: (account: string, messageId: string) => call<void>('later_cancel', { account, messageId }),
+  plans: () => call<Plans>('plans'),
+  boxFolders: () => call<BoxFolder[]>('box_folders'),
   letterLink: (url: string) => call<void>('letter_link', { url }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
   letterDelete: (id: number) => call<void>('letter_delete', { id }),

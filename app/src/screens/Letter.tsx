@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api, message, type LetterView, type Person, type ThreadLetter } from '../api';
+import { api, message, type LetterView, type Person, type Plans, type ThreadLetter } from '../api';
+import { FOLDERS } from '../folders';
 import { Header, Icon } from '../ui';
+import When, { whenText } from './When';
 
 const fullDate = (ts: number) => new Date(ts * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -79,7 +81,10 @@ type BodyProps = {
   single: boolean;
   onBack: () => void;
   onCompose: (mode: Mode, id: number) => void;
-  onDeleted: (id: number) => void;
+  /** Письмо ушло с экрана: удалено или отложено — и что об этом сказать. */
+  onGone: (id: number, text: string) => void;
+  /** Отложенные письма — у такого письма вместо «Отложить» видно, когда оно вернётся. */
+  plans: Plans | null;
   /** Письмо открылось — прочитано; отметки поменялись. */
   onFlags?: (id: number, flags: LetterView['flags']) => void;
   toast: (text: string) => void;
@@ -89,11 +94,12 @@ type BodyProps = {
 };
 
 /** Письмо целиком: кто и кому, картинки по нажатию, текст или HTML, вложения, ответ. */
-function LetterBody({ id, single, onBack, onCompose, onDeleted, onFlags, toast, several, head }: BodyProps) {
+function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toast, several, head }: BodyProps) {
   const [l, setL] = useState<LetterView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [images, setImages] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [snoozing, setSnoozing] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -119,8 +125,15 @@ function LetterBody({ id, single, onBack, onCompose, onDeleted, onFlags, toast, 
       .finally(() => setBusy(false));
   };
 
+  const snoozed = l?.message_id ? plans?.snoozes.find((z) => z.message_id === l.message_id && z.account === l.account.toLowerCase()) : undefined;
+  const canSnooze = !!l?.message_id && !snoozed && !['trash', 'junk', 'drafts'].includes(l.role);
   const tools = l && (
     <span className="topbar-tools">
+      {canSnooze && (
+        <button type="button" className="icon-btn" aria-label="Отложить" aria-expanded={snoozing} disabled={busy} onClick={() => setSnoozing(!snoozing)}>
+          <Icon name="clock" size={22} />
+        </button>
+      )}
       <button
         type="button"
         className="icon-btn"
@@ -138,7 +151,7 @@ function LetterBody({ id, single, onBack, onCompose, onDeleted, onFlags, toast, 
       >
         <Icon name="star" size={22} style={l.flags.flagged ? { color: 'var(--work)', fill: 'currentColor' } : undefined} />
       </button>
-      <button type="button" className="icon-btn" aria-label={l.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} disabled={busy} onClick={() => act(() => api.letterDelete(id), () => onDeleted(id))}>
+      <button type="button" className="icon-btn" aria-label={l.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} disabled={busy} onClick={() => act(() => api.letterDelete(id), () => onGone(id, 'Письмо удалено'))}>
         <Icon name="trash" size={22} />
       </button>
     </span>
@@ -149,6 +162,24 @@ function LetterBody({ id, single, onBack, onCompose, onDeleted, onFlags, toast, 
     <>
       {single && <Header title="" onBack={onBack} right={tools} />}
       {head}
+      {snoozing && l && (
+        <When
+          title="Отложить письмо до"
+          busy={busy}
+          onCancel={() => setSnoozing(false)}
+          onPick={(ts) => act(() => api.letterSnooze(id, ts), () => onGone(id, `Письмо вернётся ${whenText(ts)}`))}
+        />
+      )}
+      {snoozed && l && (
+        <div className="letter-images">
+          <span className="small muted">
+            Отложено — вернётся {FOLDERS.find((x) => x.role === 'inbox') && snoozed.back_to.toUpperCase() === 'INBOX' ? 'во «Входящие»' : 'в свою папку'} {whenText(snoozed.until)}.
+          </span>
+          <button type="button" className="link-btn" disabled={busy} onClick={() => act(() => api.letterUnsnooze(l.account, snoozed.message_id), () => onGone(id, 'Письмо возвращается'))}>
+            Вернуть сейчас
+          </button>
+        </div>
+      )}
       {error && <p className="warn-text">{error}</p>}
       {!l && !error && <p className="muted">Открываю письмо…</p>}
       {l && (
@@ -228,8 +259,8 @@ type Props = {
   onBack: () => void;
   /** Ответить, ответить всем, переслать — открыть новое письмо. */
   onCompose: (mode: Mode, id: number) => void;
-  /** Цепочка опустела (письмо удалено) — вернуться к списку. */
-  onDeleted: () => void;
+  /** Цепочка опустела (письмо удалено или отложено) — вернуться к списку и сказать об этом. */
+  onGone: (text: string) => void;
   toast: (text: string) => void;
   /** Подключено несколько ящиков — показать, в каком письмо. */
   several: boolean;
@@ -244,10 +275,15 @@ const plural = (n: number) => {
 };
 
 /** Открытое письмо, а если оно в цепочке — вся цепочка: непрочитанные и последнее развёрнуты, остальные — строкой. */
-export default function Letter({ id, onBack, onCompose, onDeleted, toast, several }: Props) {
+export default function Letter({ id, onBack, onCompose, onGone, toast, several }: Props) {
   const [items, setItems] = useState<ThreadLetter[] | null>(null);
   const [open, setOpen] = useState<number[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [plans, setPlans] = useState<Plans | null>(null);
+
+  useEffect(() => {
+    api.plans().then(setPlans, () => undefined);
+  }, [id]);
 
   useEffect(() => {
     let live = true;
@@ -264,10 +300,10 @@ export default function Letter({ id, onBack, onCompose, onDeleted, toast, severa
     };
   }, [id]);
 
-  const deleted = (gone: number) => {
-    const rest = (items ?? []).filter((l) => l.id !== gone);
-    if (rest.length === 0) return onDeleted();
-    toast('Письмо удалено');
+  const gone = (lid: number, text: string) => {
+    const rest = (items ?? []).filter((l) => l.id !== lid);
+    if (rest.length === 0) return onGone(text);
+    toast(text);
     setItems(rest);
   };
   const flags = (lid: number, f: ThreadLetter['flags']) => setItems((list) => list && list.map((l) => (l.id === lid ? { ...l, flags: f } : l)));
@@ -284,7 +320,7 @@ export default function Letter({ id, onBack, onCompose, onDeleted, toast, severa
   if (items.length === 1)
     return (
       <div className="stack letter">
-        <LetterBody id={items[0].id} single onBack={onBack} onCompose={onCompose} onDeleted={deleted} toast={toast} several={several} />
+        <LetterBody id={items[0].id} single onBack={onBack} onCompose={onCompose} onGone={gone} plans={plans} toast={toast} several={several} />
       </div>
     );
 
@@ -320,7 +356,7 @@ export default function Letter({ id, onBack, onCompose, onDeleted, toast, severa
           );
           return (
             <section key={l.id} className={`thread-letter${expanded ? ' open' : ''}`}>
-              {expanded ? <LetterBody id={l.id} single={false} onBack={onBack} onCompose={onCompose} onDeleted={deleted} onFlags={flags} toast={toast} several={several} head={head} /> : head}
+              {expanded ? <LetterBody id={l.id} single={false} onBack={onBack} onCompose={onCompose} onGone={gone} plans={plans} onFlags={flags} toast={toast} several={several} head={head} /> : head}
             </section>
           );
         })}
