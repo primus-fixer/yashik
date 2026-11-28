@@ -1,0 +1,200 @@
+//! Работа в фоне: уведомления о новых письмах и — на компьютере — значок в трее: закрытое окно не выключает
+//! «Ящик», почта проверяется дальше; выйти — из меню значка. Настройки у каждого устройства свои.
+//!
+//! Пока здесь, в «Ящике»; в kit — когда трей и уведомления понадобятся другому приложению.
+
+use crate::{err, AppState, Res};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_notification::NotificationExt;
+use yashik_core::maildb;
+
+/// Уведомлять о новых письмах: on / off (по умолчанию — да).
+const NOTIFY: &str = "mail.notify";
+/// Закрытое окно остаётся в трее: on / off (по умолчанию — да; только компьютер).
+const BACKGROUND: &str = "mail.background";
+/// До какого времени прихода письма уже уведомляли (секунды Unix).
+const NOTIFIED: &str = "mail.notified";
+/// Сказали ли, что «Ящик» остался в трее, — один раз.
+const TOLD: &str = "mail.tray_told";
+
+/// Окно «Ящика» на виду: о письмах, которые и так видно, не уведомлять.
+static FRONT: AtomicBool = AtomicBool::new(true);
+
+pub fn on_focus(focused: bool) {
+    FRONT.store(focused, Ordering::Relaxed);
+}
+
+fn meta(state: &AppState, key: &str) -> Option<String> {
+    state.store().ok().and_then(|st| st.meta(key).ok().flatten())
+}
+
+fn on(state: &AppState, key: &str) -> bool {
+    meta(state, key).as_deref() != Some("off")
+}
+
+/// Закрывать окно в трей, а не выключать «Ящик»: включено и значок в трее есть (без него окно не вернуть).
+pub fn keep_running(app: &AppHandle) -> bool {
+    #[cfg(desktop)]
+    {
+        on(&app.state::<AppState>(), BACKGROUND) && app.tray_by_id("main").is_some()
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        false
+    }
+}
+
+/// После проверки почты: уведомить о новых непрочитанных во «Входящих» (если окно не на виду) и обновить
+/// подсказку значка в трее — сколько непрочитанных.
+pub fn after_sync(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let now = yashik_core::mailsync::now();
+    let (fresh, total, unread) = {
+        let Ok(st) = state.store() else { return };
+        let last: Option<i64> = st.meta(NOTIFIED).ok().flatten().and_then(|v| v.parse().ok());
+        let Some(last) = last else {
+            // Первый раз — только запомнить: о письмах, которые пришли до установки, не уведомлять.
+            let _ = st.set_meta(NOTIFIED, &now.to_string());
+            return;
+        };
+        let (fresh, total) = maildb::fresh_inbox(st.conn(), last, 3).unwrap_or_default();
+        if let Some(newest) = fresh.first() {
+            let _ = st.set_meta(NOTIFIED, &newest.date.max(last).to_string());
+        }
+        let unread = maildb::unread(st.conn()).unwrap_or_default().into_iter().find(|(r, _)| r == "inbox").map_or(0, |(_, n)| n);
+        (fresh, total, unread)
+    };
+    tooltip(app, unread);
+    if fresh.is_empty() || !on(&state, NOTIFY) || (FRONT.load(Ordering::Relaxed) && visible(app)) {
+        return;
+    }
+    let (title, body) = if total == 1 {
+        (fresh[0].who.clone(), if fresh[0].subject.is_empty() { "(без темы)".to_string() } else { fresh[0].subject.clone() })
+    } else {
+        let mut who: Vec<&str> = fresh.iter().map(|f| f.who.as_str()).collect();
+        who.dedup();
+        (format!("{total} {}", letters(total)), format!("От: {}{}", who.join(", "), if total as usize > fresh.len() { " и других" } else { "" }))
+    };
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+/// «1 новое письмо», «3 новых письма», «5 новых писем».
+fn letters(n: u32) -> &'static str {
+    let (d, h) = (n % 10, n % 100);
+    if d == 1 && h != 11 {
+        "новое письмо"
+    } else if (2..=4).contains(&d) && !(12..=14).contains(&h) {
+        "новых письма"
+    } else {
+        "новых писем"
+    }
+}
+
+fn visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
+}
+
+/// Подсказка значка в трее: «Ящик — 3 непрочитанных».
+#[allow(unused_variables)]
+fn tooltip(app: &AppHandle, unread: u32) {
+    #[cfg(desktop)]
+    if let Some(tray) = app.tray_by_id("main") {
+        let text = if unread == 0 { "Ящик".to_string() } else { format!("Ящик — непрочитанных: {unread}") };
+        let _ = tray.set_tooltip(Some(text));
+    }
+}
+
+/// Значок в трее: открыть «Ящик», проверить почту, выйти. Нажатие на значок — открыть окно.
+#[cfg(desktop)]
+pub fn tray(app: &AppHandle) -> tauri::Result<()> {
+    use crate::mail::Mail;
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let open = MenuItem::with_id(app, "open", "Открыть «Ящик»", true, None::<&str>)?;
+    let check = MenuItem::with_id(app, "check", "Проверить почту", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &check, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main").tooltip("Ящик").menu(&menu).show_menu_on_left_click(false);
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => crate::show_main(app),
+            "check" => app.state::<Mail>().wake(),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                crate::show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+/// Окно закрыли, а «Ящик» работает в фоне: один раз сказать, где он теперь.
+pub fn hidden_to_tray(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if meta(&state, TOLD).is_some() {
+        return;
+    }
+    if let Ok(st) = state.store() {
+        let _ = st.set_meta(TOLD, "1");
+    }
+    let _ = app.notification().builder().title("«Ящик» работает в фоне").body("Почта проверяется дальше. Открыть или выйти — значок «Ящика» рядом с часами.").show();
+}
+
+/// Настройки фона для экрана.
+#[derive(Serialize)]
+pub struct Background {
+    notify: bool,
+    /// Только компьютер: закрытое окно остаётся в трее.
+    tray: Option<bool>,
+}
+
+#[tauri::command]
+pub fn background_get(state: State<'_, AppState>) -> Background {
+    Background { notify: on(&state, NOTIFY), tray: cfg!(desktop).then(|| on(&state, BACKGROUND)) }
+}
+
+/// Включить или выключить уведомления (на телефоне — спросить разрешение) и работу в трее.
+#[tauri::command]
+pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option<bool>, tray: Option<bool>) -> Res<Background> {
+    if let Some(n) = notify {
+        if n {
+            #[cfg(mobile)]
+            {
+                use tauri_plugin_notification::PermissionState;
+                if app.notification().permission_state().map_err(err)? != PermissionState::Granted && app.notification().request_permission().map_err(err)? != PermissionState::Granted {
+                    return Err("Уведомления запрещены в настройках телефона — разрешите их «Ящику»".into());
+                }
+            }
+        }
+        state.store()?.set_meta(NOTIFY, if n { "on" } else { "off" }).map_err(err)?;
+    }
+    if let Some(t) = tray {
+        state.store()?.set_meta(BACKGROUND, if t { "on" } else { "off" }).map_err(err)?;
+    }
+    let _ = &app;
+    Ok(background_get(state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::letters;
+
+    #[test]
+    fn how_many_new_letters() {
+        assert_eq!(letters(1), "новое письмо");
+        assert_eq!(letters(3), "новых письма");
+        assert_eq!(letters(5), "новых писем");
+        assert_eq!(letters(11), "новых писем");
+        assert_eq!(letters(21), "новое письмо");
+        assert_eq!(letters(112), "новых писем");
+    }
+}

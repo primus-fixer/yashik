@@ -308,6 +308,7 @@ async fn run(app: &AppHandle, full: bool) -> bool {
         s.errors = errors;
         s.waiting = w;
     });
+    crate::background::after_sync(app);
     true
 }
 
