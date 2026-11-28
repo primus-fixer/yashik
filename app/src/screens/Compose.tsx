@@ -1,0 +1,162 @@
+import { useEffect, useRef, useState } from 'react';
+import { api, message, type AccountView, type Draft, type Person } from '../api';
+import { Header } from '../ui';
+
+type Props = {
+  draft: Draft;
+  onClose: () => void;
+  toast: (text: string) => void;
+};
+
+/** Последний адрес в строке «Кому» — то, что сейчас набирают. */
+const lastChunk = (s: string) => s.split(/[,;]/).pop()?.trim() ?? '';
+
+const line = (p: Person) => (p.name ? `${p.name} <${p.addr}>` : p.addr);
+
+/** Поле адресов с подсказками из переписки. */
+function Addresses({ label, value, onChange, disabled, autoFocus }: { label: string; value: string; onChange: (v: string) => void; disabled: boolean; autoFocus?: boolean }) {
+  const [hints, setHints] = useState<Person[]>([]);
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    const q = lastChunk(value);
+    if (!focused || q.length < 2) {
+      setHints([]);
+      return;
+    }
+    let live = true;
+    const t = window.setTimeout(() => api.contacts(q).then((h) => live && setHints(h), () => undefined), 150);
+    return () => {
+      live = false;
+      window.clearTimeout(t);
+    };
+  }, [value, focused]);
+  const pick = (p: Person) => {
+    const parts = value.split(/[,;]/);
+    parts[parts.length - 1] = ` ${line(p)}`;
+    onChange(`${parts.join(',').replace(/^\s+/, '')}, `);
+    setHints([]);
+  };
+  return (
+    <label className="field compose-field">
+      <span>{label}</span>
+      <input
+        type="text"
+        inputMode="email"
+        autoCapitalize="none"
+        spellCheck={false}
+        autoFocus={autoFocus}
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => window.setTimeout(() => setFocused(false), 150)}
+      />
+      {hints.length > 0 && (
+        <div className="hints" role="listbox" aria-label="Подсказки адресов">
+          {hints.map((h) => (
+            <button key={h.addr} type="button" role="option" aria-selected={false} className="hint" onMouseDown={(e) => e.preventDefault()} onClick={() => pick(h)}>
+              <span className="lines">
+                <span className="title">{h.name || h.addr}</span>
+                {h.name && <span className="sub">{h.addr}</span>}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </label>
+  );
+}
+
+/** Новое письмо, ответ или пересылка: от какого ящика, кому, тема, текст. Простой текст; оформление — позже. */
+export default function Compose({ draft, onClose, toast }: Props) {
+  const [d, setD] = useState<Draft>(draft);
+  const [accounts, setAccounts] = useState<AccountView[]>([]);
+  const [more, setMore] = useState(!!(draft.cc || draft.bcc));
+  const [busy, setBusy] = useState<'send' | 'save' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const body = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    api.accounts().then(setAccounts, () => undefined);
+    // Ответ: курсор — в начало текста, над цитатой.
+    if (draft.answers && body.current) {
+      body.current.focus();
+      body.current.setSelectionRange(0, 0);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const set = (patch: Partial<Draft>) => setD({ ...d, ...patch });
+  const title = d.forward && !d.replaces ? 'Пересылка' : d.answers ? 'Ответ' : d.replaces ? 'Черновик' : 'Новое письмо';
+
+  const run = (kind: 'send' | 'save') => {
+    setBusy(kind);
+    setError(null);
+    (kind === 'send' ? api.composeSend(d) : api.composeSave(d))
+      .then(() => {
+        toast(kind === 'send' ? 'Письмо отправлено' : 'Черновик сохранён');
+        onClose();
+      })
+      .catch((e) => setError(message(e)))
+      .finally(() => setBusy(null));
+  };
+
+  const locked = busy !== null;
+  return (
+    <div className="stack compose">
+      <Header title={title} onBack={onClose} backLabel="Закрыть" />
+      <form
+        className="stack-s"
+        onSubmit={(e) => {
+          e.preventDefault();
+          run('send');
+        }}
+      >
+        {accounts.length > 1 && (
+          <label className="field">
+            <span>От кого</span>
+            <select className="input" value={d.account} disabled={locked || !!d.answers} onChange={(e) => set({ account: e.target.value })}>
+              {accounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name ? `${a.name} <${a.email}>` : a.email}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <Addresses label="Кому" value={d.to} onChange={(to) => set({ to })} disabled={locked} autoFocus={!d.answers && !d.to} />
+        {more ? (
+          <>
+            <Addresses label="Копия" value={d.cc} onChange={(cc) => set({ cc })} disabled={locked} />
+            <Addresses label="Скрытая копия" value={d.bcc} onChange={(bcc) => set({ bcc })} disabled={locked} />
+          </>
+        ) : (
+          <button type="button" className="link-btn compose-more" onClick={() => setMore(true)}>
+            Копия и скрытая копия
+          </button>
+        )}
+        <label className="field">
+          <span>Тема</span>
+          <input type="text" value={d.subject} disabled={locked} onChange={(e) => set({ subject: e.target.value })} />
+        </label>
+        <label className="field">
+          <span>Текст</span>
+          <textarea ref={body} className="input compose-body" rows={14} value={d.body} disabled={locked} onChange={(e) => set({ body: e.target.value })} />
+        </label>
+        {d.forward && <p className="small muted">Вложения исходного письма уйдут вместе с этим.</p>}
+        {error && <p className="small warn-text">{error}</p>}
+        <div className="key-actions">
+          <button type="submit" className="btn primary small" disabled={locked}>
+            {busy === 'send' ? 'Отправляю…' : 'Отправить'}
+          </button>
+          <button type="button" className="btn line small" disabled={locked} onClick={() => run('save')}>
+            {busy === 'save' ? 'Сохраняю…' : 'В черновики'}
+          </button>
+          <button type="button" className="link-btn" disabled={locked} onClick={onClose}>
+            Отмена
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

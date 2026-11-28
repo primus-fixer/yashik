@@ -44,8 +44,18 @@ pub fn migrate(db: &Connection) -> Result<()> {
             UNIQUE (account, folder, uid)
         );
         CREATE INDEX IF NOT EXISTS mail_message_by_date ON mail_message (account, folder, date DESC);
-        CREATE VIRTUAL TABLE IF NOT EXISTS mail_fts USING fts5(terms, tokenize = 'ascii');",
-    )
+        CREATE VIRTUAL TABLE IF NOT EXISTS mail_fts USING fts5(terms, tokenize = 'ascii');
+        CREATE TABLE IF NOT EXISTS mail_body (
+            id INTEGER PRIMARY KEY,
+            raw BLOB NOT NULL
+        );",
+    )?;
+    // Адреса получателей — для подсказок «Кому» (добавлено после первой версии таблицы).
+    let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('mail_message') WHERE name = 'recipient_addrs'")?.exists([])?;
+    if !has {
+        db.execute_batch("ALTER TABLE mail_message ADD COLUMN recipient_addrs TEXT NOT NULL DEFAULT ''")?;
+    }
+    Ok(())
 }
 
 /// Отметки письма на сервере.
@@ -132,6 +142,7 @@ pub fn reset_folder(db: &mut Connection, account: &str, folder: &str, uidvalidit
 
 fn drop_messages(tx: &Connection, account: &str, folder: &str) -> Result<()> {
     tx.execute("DELETE FROM mail_fts WHERE rowid IN (SELECT id FROM mail_message WHERE account = ?1 AND folder = ?2)", params![account, folder])?;
+    tx.execute("DELETE FROM mail_body WHERE id IN (SELECT id FROM mail_message WHERE account = ?1 AND folder = ?2)", params![account, folder])?;
     tx.execute("DELETE FROM mail_message WHERE account = ?1 AND folder = ?2", params![account, folder])?;
     Ok(())
 }
@@ -148,8 +159,8 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
     let tx = db.transaction()?;
     {
         let mut ins = tx.prepare(
-            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments, recipient_addrs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT (account, folder, uid) DO UPDATE SET seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered
              RETURNING id",
         )?;
@@ -171,7 +182,8 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
                     h.flags.flagged,
                     h.flags.answered,
                     h.size,
-                    h.attachments
+                    h.attachments,
+                    h.recipient_addrs
                 ],
                 |r| r.get(0),
             )?;
@@ -198,9 +210,11 @@ pub fn remove(db: &mut Connection, account: &str, folder: &str, uids: &[u32]) ->
     let tx = db.transaction()?;
     {
         let mut fts = tx.prepare("DELETE FROM mail_fts WHERE rowid = (SELECT id FROM mail_message WHERE account = ?1 AND folder = ?2 AND uid = ?3)")?;
+        let mut body = tx.prepare("DELETE FROM mail_body WHERE id = (SELECT id FROM mail_message WHERE account = ?1 AND folder = ?2 AND uid = ?3)")?;
         let mut del = tx.prepare("DELETE FROM mail_message WHERE account = ?1 AND folder = ?2 AND uid = ?3")?;
         for uid in uids {
             fts.execute(params![account, folder, uid])?;
+            body.execute(params![account, folder, uid])?;
             del.execute(params![account, folder, uid])?;
         }
     }
@@ -336,6 +350,7 @@ pub fn unread(db: &Connection) -> Result<Vec<(String, u32)>> {
 pub fn forget_account(db: &mut Connection, account: &str) -> Result<()> {
     let tx = db.transaction()?;
     tx.execute("DELETE FROM mail_fts WHERE rowid IN (SELECT id FROM mail_message WHERE account = ?1)", [account])?;
+    tx.execute("DELETE FROM mail_body WHERE id IN (SELECT id FROM mail_message WHERE account = ?1)", [account])?;
     tx.execute("DELETE FROM mail_message WHERE account = ?1", [account])?;
     tx.execute("DELETE FROM mail_folder WHERE account = ?1", [account])?;
     tx.commit()
@@ -344,6 +359,128 @@ pub fn forget_account(db: &mut Connection, account: &str) -> Result<()> {
 /// Ящики, у которых на устройстве есть письма или папки.
 pub fn accounts(db: &Connection) -> Result<Vec<String>> {
     db.prepare("SELECT DISTINCT account FROM mail_folder")?.query_map([], |r| r.get(0))?.collect()
+}
+
+/// Письмо в базе: где оно на сервере и что о нём известно из заголовка.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub id: i64,
+    pub account: String,
+    pub folder: String,
+    pub role: Role,
+    pub uid: u32,
+    pub date: i64,
+    pub subject: String,
+    pub flags: Flags,
+}
+
+pub fn stored(db: &Connection, id: i64) -> Result<Option<Stored>> {
+    db.query_row(
+        "SELECT m.id, m.account, m.folder, f.role, m.uid, m.date, m.subject, m.seen, m.flagged, m.answered
+         FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.id = ?1",
+        [id],
+        |r| {
+            let role: String = r.get(3)?;
+            Ok(Stored {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                folder: r.get(2)?,
+                role: role_from_code(&role).unwrap_or(Role::Other),
+                uid: r.get(4)?,
+                date: r.get(5)?,
+                subject: r.get(6)?,
+                flags: Flags { seen: r.get(7)?, flagged: r.get(8)?, answered: r.get(9)? },
+            })
+        },
+    )
+    .optional()
+}
+
+/// Папка ящика с таким назначением («Черновики», «Отправленные»), если она есть.
+pub fn folder_with_role(db: &Connection, account: &str, role: Role) -> Result<Option<String>> {
+    db.query_row("SELECT name FROM mail_folder WHERE account = ?1 AND role = ?2 AND selectable = 1 ORDER BY name LIMIT 1", params![account, role_code(role)], |r| r.get(0))
+        .optional()
+}
+
+/// Письмо целиком, если уже загружено.
+pub fn body(db: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
+    db.query_row("SELECT raw FROM mail_body WHERE id = ?1", [id], |r| r.get(0)).optional()
+}
+
+/// Сохранить письмо целиком; его текст добавляется в указатель поиска.
+pub fn save_body(db: &mut Connection, id: i64, raw: &[u8], text: &str) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute("INSERT OR REPLACE INTO mail_body (id, raw) VALUES (?1, ?2)", params![id, raw])?;
+    let head: Option<String> = tx
+        .query_row(
+            "SELECT subject || ' ' || from_name || ' ' || from_addr || ' ' || recipients || ' ' || recipient_addrs FROM mail_message WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(head) = head {
+        tx.execute("INSERT OR REPLACE INTO mail_fts (rowid, terms) VALUES (?1, ?2)", params![id, index_text(&format!("{head} {text}"))])?;
+    }
+    tx.commit()
+}
+
+/// Отметки письма на устройстве — после того как их поменяли на сервере.
+pub fn set_message_flags(db: &Connection, id: i64, flags: Flags) -> Result<()> {
+    db.execute("UPDATE mail_message SET seen = ?2, flagged = ?3, answered = ?4 WHERE id = ?1", params![id, flags.seen, flags.flagged, flags.answered])?;
+    Ok(())
+}
+
+/// Письмо убрали с сервера (удалили, перенесли): на устройстве его тоже больше нет.
+pub fn forget_message(db: &mut Connection, id: i64) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM mail_fts WHERE rowid = ?1", [id])?;
+    tx.execute("DELETE FROM mail_body WHERE id = ?1", [id])?;
+    tx.execute("DELETE FROM mail_message WHERE id = ?1", [id])?;
+    tx.commit()
+}
+
+/// Подсказка адреса: имя и адрес.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Contact {
+    pub name: String,
+    pub addr: String,
+}
+
+/// Подсказки «Кому» — только из переписки: кто писал вам и кому писали вы. Чаще встречавшиеся — выше.
+pub fn contacts(db: &Connection, prefix: &str, limit: u32) -> Result<Vec<Contact>> {
+    let p = prefix.trim().to_lowercase();
+    if p.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut counts: std::collections::HashMap<String, (String, u32, i64)> = std::collections::HashMap::new();
+    let mut add = |name: &str, addr: &str, date: i64| {
+        let addr = addr.trim();
+        if !addr.contains('@') {
+            return;
+        }
+        let key = addr.to_lowercase();
+        let e = counts.entry(key).or_insert((String::new(), 0, 0));
+        if e.0.is_empty() && !name.trim().is_empty() {
+            e.0 = name.trim().to_string();
+        }
+        e.1 += 1;
+        e.2 = e.2.max(date);
+    };
+    let mut st = db.prepare("SELECT from_name, from_addr, date FROM mail_message")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+        let (name, addr, date) = row?;
+        add(&name, &addr, date);
+    }
+    let mut st = db.prepare("SELECT m.recipient_addrs, m.date FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE f.role = 'sent'")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (addrs, date) = row?;
+        for a in addrs.split_whitespace() {
+            add("", a, date);
+        }
+    }
+    let mut out: Vec<(String, (String, u32, i64))> = counts.into_iter().filter(|(addr, (name, _, _))| addr.contains(&p) || name.to_lowercase().contains(&p)).collect();
+    out.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(b.1 .2.cmp(&a.1 .2)));
+    Ok(out.into_iter().take(limit as usize).map(|(addr, (name, _, _))| Contact { name, addr }).collect())
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 Почтовый клиент для Windows и Android: все ящики в одном месте — Яндекс, Gmail, Mail.ru и любой с IMAP, письма
 в зашифрованной базе на устройстве, без сторонних серверов. План и этапы — [docs/plan.md](docs/plan.md).
 
-Приложение на общем модуле [kit](https://github.com/primus-fixer/kit) 0.12.0: Tauri 2, React и Rust,
+Приложение на общем модуле [kit](https://github.com/primus-fixer/kit) 0.12.1: Tauri 2, React и Rust,
 Windows и Android. Из kit — вход по PIN-коду, отпечатку и Windows Hello, зашифрованная база с журналом
 записей, обмен по Wi‑Fi и через облако (Яндекс Диск, свой сервер WebDAV), общий интерфейс и сборки.
 
@@ -11,9 +11,9 @@ Windows и Android. Из kit — вход по PIN-коду, отпечатку 
 
 | Папка | Что там |
 |---|---|
-| `crates/yashik-core` | Ядро: записи и чем «Ящик» отличается от других приложений на kit — название, порты, метки, имена файлов (`src/lib.rs`); ящики и службы (`src/account.rs`), вход и папки по IMAP (`src/imap.rs`), правила поиска — словоформы, транслит, раскладка (`src/search.rs`) |
-| `app/src-tauri` | Приложение Tauri: открытие базы, вход, обмен, команды экранов (`src/lib.rs`), ящики (`src/mail.rs`), строки ключей (`src/names.rs`) |
-| `app/src` | Экраны (React): папки «Входящие», «Отправленные», «Черновики», «Спам», «Корзина» с полем поиска под названием (`screens/Folder.tsx`), «Папки», «Настройки» (ящики, вид, вход, обмен по Wi‑Fi, облако) |
+| `crates/yashik-core` | Ядро: записи и чем «Ящик» отличается от других приложений на kit — название, порты, метки, имена файлов (`src/lib.rs`); ящики и службы (`src/account.rs`), вход и папки по IMAP (`src/imap.rs`), таблицы писем в базе (`src/maildb.rs`), загрузка писем (`src/mailsync.rs`), действия с письмами на сервере (`src/remote.rs`), разбор письма и безопасный HTML (`src/letter.rs`), новое письмо, ответ, пересылка и отправка по SMTP (`src/compose.rs`), правила поиска — словоформы, транслит, раскладка (`src/search.rs`) |
+| `app/src-tauri` | Приложение Tauri: открытие базы, вход, обмен, команды экранов (`src/lib.rs`), ящики и проверка почты в фоне (`src/mail.rs`), письмо, вложения и отправка (`src/letters.rs`), строки ключей (`src/names.rs`) |
+| `app/src` | Экраны (React): папки «Входящие», «Отправленные», «Черновики», «Спам», «Корзина» с полем поиска под названием (`screens/Folder.tsx`), письмо (`screens/Letter.tsx`), новое письмо (`screens/Compose.tsx`), «Папки», «Настройки» (ящики, вид, вход, обмен по Wi‑Fi, облако) |
 
 Записи лежат в хранилище kit (`kit_core::store`): `store.put(вид, номер, &значение)`, `get`, `list`,
 `delete`. Каждое изменение попадает в журнал и само уходит на другие устройства — по Wi‑Fi и через облако.
@@ -42,12 +42,13 @@ cargo test
 cd app && npm run build
 ```
 
-Проверки почты ходят на настоящий сервер IMAP — `pymap` с ящиком-образцом в памяти. Без него они
-пропускаются; чтобы прогнать их, поставьте `pymap` и укажите путь к нему:
+Проверки почты ходят на настоящие серверы: IMAP — `pymap` с ящиком-образцом в памяти, SMTP — `aiosmtpd`,
+который складывает отправленные письма в папку. Без них эти проверки пропускаются; чтобы прогнать их,
+поставьте оба и укажите пути:
 
 ```
-python3 -m venv /tmp/pymap && /tmp/pymap/bin/pip install pymap
-YASHIK_PYMAP=/tmp/pymap/bin/pymap cargo test
+python3 -m venv /tmp/pymap && /tmp/pymap/bin/pip install pymap aiosmtpd
+YASHIK_PYMAP=/tmp/pymap/bin/pymap YASHIK_AIOSMTPD=/tmp/pymap/bin/python cargo test
 ```
 
 ## Сборки

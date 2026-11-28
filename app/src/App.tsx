@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LockScreen, PinFlow, applyTheme, store, stored, type PinMode, type ThemeMode } from '@primus-fixer/kit/ui';
-import { api, LOCKED, message, type LockStatus, type MailStatus } from './api';
+import { api, LOCKED, message, type Draft, type LockStatus, type MailStatus, type MessageRow } from './api';
 import { Icon, NAME, NAME_ACC } from './ui';
 import { FOLDERS, type FolderId } from './folders';
+import Compose from './screens/Compose';
 import Folder from './screens/Folder';
+import Letter from './screens/Letter';
 import Folders from './screens/Folders';
 import Settings from './screens/Settings';
 
-export type Route = { name: 'folder'; id: FolderId } | { name: 'folders' } | { name: 'settings' };
+export type Route = { name: 'folder'; id: FolderId } | { name: 'folders' } | { name: 'settings' } | { name: 'letter'; id: number } | { name: 'compose'; draft: Draft };
 
 export type Nav = {
   go: (r: Route) => void;
@@ -31,7 +33,7 @@ const TABS: { id: Tab; route: Route; label: string; icon: string }[] = [
   { id: 'folders', route: { name: 'folders' }, label: 'Папки', icon: 'folder' },
   { id: 'settings', route: { name: 'settings' }, label: 'Настройки', icon: 'settings' },
 ];
-const tabOf = (r: Route): Tab => (r.name === 'folder' ? (r.id === 'inbox' ? 'inbox' : 'folders') : r.name);
+const tabOf = (r: Route): Tab => (r.name === 'folder' ? (r.id === 'inbox' ? 'inbox' : 'folders') : r.name === 'folders' || r.name === 'settings' ? r.name : 'inbox');
 const same = (a: Route, b: Route) => a.name === b.name && (a.name !== 'folder' || (b.name === 'folder' && a.id === b.id));
 
 function useWide(): boolean {
@@ -235,9 +237,19 @@ export default function App() {
     goTop({ name: 'settings' });
     window.setTimeout(() => document.getElementById('accounts')?.scrollIntoView({ block: 'start' }), 50);
   };
-  // Новое письмо — на следующем этапе; пока ящиков нет, писать не с чего.
-  const write = () => setToast(accounts ? 'Новое письмо появится вместе с загрузкой писем — в следующей версии' : 'Сначала подключите ящик: Настройки → Ящики');
-  const showFab = !wide && route.name !== 'settings';
+  /** Новое письмо — от первого ящика; пока ящиков нет, писать не с чего. */
+  const write = () => {
+    if (!accounts) return setToast('Сначала подключите ящик: Настройки → Ящики');
+    api.composeNew().then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)));
+  };
+  /** Письмо из списка: черновик — продолжить писать, остальные — прочитать. */
+  const open = (row: MessageRow, role: string) => {
+    if (role === 'drafts') api.composeDraft(row.id).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)));
+    else nav.go({ name: 'letter', id: row.id });
+  };
+  // Меню и нижняя панель подсвечивают раздел, из которого открыли письмо.
+  const base = route.name === 'letter' || route.name === 'compose' ? (history[0] ?? INBOX) : route;
+  const showFab = !wide && (route.name === 'folder' || route.name === 'folders');
 
   let body;
   if (!ready) body = <p className="muted">Открываю…</p>;
@@ -246,10 +258,26 @@ export default function App() {
       <Settings scheme={scheme} setScheme={setScheme} mode={mode} setMode={setMode} nav={nav} security={security} onSynced={() => setSynced((n) => n + 1)} synced={synced} onAccounts={() => setAccountsRev((n) => n + 1)} />
     );
   else if (route.name === 'folders') body = <Folders wide={wide} onOpen={(id) => nav.go({ name: 'folder', id })} />;
+  else if (route.name === 'letter')
+    body = (
+      <Letter
+        key={route.id}
+        id={route.id}
+        several={accounts > 1}
+        onBack={nav.back}
+        onCompose={(mode) => api.composeReply(route.id, mode).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)))}
+        onDeleted={() => {
+          setToast('Письмо удалено');
+          nav.back();
+        }}
+        toast={setToast}
+      />
+    );
+  else if (route.name === 'compose') body = <Compose draft={route.draft} onClose={nav.back} toast={setToast} />;
   else {
     // На телефоне все папки, кроме «Входящих», открываются из «Папок» — у них сверху «Назад».
     const back = !wide && route.id !== 'inbox' ? () => (history.length ? nav.back() : goTop({ name: 'folders' })) : undefined;
-    body = <Folder key={route.id} id={route.id} synced={synced} accounts={accounts} mail={mail} mailRev={mailRev} onConnect={connect} onBack={back} toast={setToast} />;
+    body = <Folder key={route.id} id={route.id} synced={synced} accounts={accounts} mail={mail} mailRev={mailRev} onConnect={connect} onBack={back} onOpen={open} toast={setToast} />;
   }
 
   return (
@@ -262,7 +290,7 @@ export default function App() {
             <span>Написать</span>
           </button>
           {MENU.map((m) => {
-            const on = same(route, m.route);
+            const on = same(base, m.route);
             // Непрочитанные — у «Входящих» и «Спама».
             const role = m.route.name === 'folder' ? FOLDERS.find((f) => f.id === (m.route as { id: FolderId }).id)?.role : undefined;
             const count = role === 'inbox' || role === 'junk' ? unread[role] ?? 0 : 0;
@@ -287,7 +315,7 @@ export default function App() {
       {!wide && (
         <nav className="bottomnav" aria-label="Разделы">
           {TABS.map((t) => {
-            const on = tabOf(route) === t.id;
+            const on = tabOf(base) === t.id;
             return (
               <button key={t.id} type="button" className={on ? 'on' : ''} aria-current={on ? 'page' : undefined} onClick={() => goTop(t.route)}>
                 <Icon name={t.icon} size={22} stroke={on ? 2 : 1.75} />
