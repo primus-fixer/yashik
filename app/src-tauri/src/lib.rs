@@ -231,6 +231,7 @@ pub fn run() {
             mail::mail_status,
             mail::mail_sync_now,
             mail::messages,
+            mail::messages_server,
             mail::unread,
             mail::storage_get,
             mail::storage_set,

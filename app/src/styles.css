@@ -285,3 +285,33 @@
   gap: 14px;
   flex-shrink: 0;
 }
+
+/* Фильтры поиска — общие «чипы» kit; срок — список в том же виде. */
+
+select.chip {
+  appearance: auto;
+  font: inherit;
+  font-size: 14px;
+}
+
+.chips .link-btn {
+  align-self: center;
+}
+
+/* Папка письма в поиске «везде». */
+
+.mail-place {
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--inset);
+  color: var(--ink2);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 400;
+  vertical-align: 1px;
+}
+
+.server-search {
+  padding-top: 4px;
+}

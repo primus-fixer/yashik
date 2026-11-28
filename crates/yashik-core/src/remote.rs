@@ -81,6 +81,41 @@ pub async fn has_message_id<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s:
     Ok(!found.is_empty())
 }
 
+/// Строка для поиска IMAP: латиница — в кавычках, остальное — литералом без ожидания ответа сервера
+/// (LITERAL+ или LITERAL- до 4 КБ). Сервер без них искать по-русски не умеет — `None`.
+fn search_string(text: &str, literal: bool) -> Option<String> {
+    if text.is_ascii() {
+        return Some(format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")));
+    }
+    let bytes = text.len();
+    (literal && bytes <= 4096).then(|| format!("{{{bytes}+}}\r\n{text}"))
+}
+
+/// Поиск по тексту писем на сервере: номера писем папки, в которых есть каждое слово (любой из вариантов
+/// слова — [`crate::search::server_words`]).
+pub async fn search_text<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, words: &[Vec<String>]) -> Result<Vec<u32>, Error> {
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let caps = timed(server, s.capabilities(), failed(server, "нет ответа")).await?;
+    let literal = caps.has_str("LITERAL+") || caps.has_str("LITERAL-");
+    let mut keys = Vec::new();
+    for alts in words {
+        let mut texts = Vec::new();
+        for a in alts {
+            texts.push(format!("TEXT {}", search_string(a, literal).ok_or_else(|| Error::Other(format!("{} не умеет искать по-русски", server.host)))?));
+        }
+        // Варианты слова — через OR: «OR TEXT a TEXT b».
+        let key = texts.into_iter().reduce(|acc, t| format!("OR {acc} {t}")).unwrap_or_default();
+        keys.push(key);
+    }
+    timed(server, s.examine(folder), failed(server, "папка не открылась")).await?;
+    let found = timed(server, s.uid_search(format!("CHARSET UTF-8 {}", keys.join(" "))), failed(server, "поиск не удался")).await?;
+    let mut uids: Vec<u32> = found.into_iter().collect();
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(uids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +154,15 @@ mod tests {
             let uid = *s.uid_search("HEADER Message-ID \"d1@example.com\"").await.unwrap().iter().next().unwrap();
             expunge(&mut s, &server, "INBOX", uid).await.unwrap();
             assert!(!has_message_id(&mut s, &server, "INBOX", "d1@example.com").await.unwrap());
+
+            // Поиск по тексту на сервере: латиница — в кавычках, кириллица — литералом (у pymap есть LITERAL+).
+            let ru = "From: a@example.com\r\nSubject: test\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nОтчёты за ноябрь во вложении\r\n";
+            append(&mut s, &server, "INBOX", "(\\Seen)", ru.as_bytes()).await.unwrap();
+            let words = crate::search::server_words;
+            assert_eq!(search_text(&mut s, &server, "INBOX", &words("отчётов")).await.unwrap().len(), 1);
+            assert_eq!(search_text(&mut s, &server, "INBOX", &words("ноябрь вложение")).await.unwrap().len(), 1);
+            assert!(search_text(&mut s, &server, "INBOX", &words("декабрь")).await.unwrap().is_empty());
+            assert!(!search_text(&mut s, &server, "INBOX", &words("Important")).await.unwrap().is_empty());
         });
     }
 }

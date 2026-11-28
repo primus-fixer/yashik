@@ -80,6 +80,8 @@ const sample = (): MessageRow[] =>
         attachments,
         snippet,
         count,
+        role,
+        place: role,
       }))
     : [];
 
@@ -191,11 +193,26 @@ export const demo: Api = {
     return a;
   },
   mailPage: async () => undefined,
-  messages: async (place, query) => {
+  messages: async (place, query, _before, filter) => {
     const role = place.kind === 'role' ? place.role : '';
     const q = query.trim().toLowerCase();
-    const rows = sample().filter((r) => r.folder === role && (!q || `${r.who} ${r.subject}`.toLowerCase().includes(q)));
+    const f = filter ?? {};
+    const rows = sample().filter(
+      (r) =>
+        (f.everywhere ? !['junk', 'trash'].includes(r.folder) : r.folder === role) &&
+        (!q || `${r.who} ${r.subject} ${r.snippet}`.toLowerCase().includes(q)) &&
+        (!f.unread || !r.flags.seen) &&
+        (!f.flagged || r.flags.flagged) &&
+        (!f.attachments || r.attachments) &&
+        (!f.since || r.date >= f.since),
+    );
     return { rows, switched: null };
+  },
+  // На «сервере» демо — одно старое письмо, которого целиком на устройстве нет.
+  messagesServer: async (_place, query) => {
+    if (!accounts.length || !/отч|счёт|счет|report/i.test(query)) return { rows: [], failed: [] };
+    const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox' };
+    return { rows: [old], failed: [] };
   },
   unread: async () => {
     const out: Record<string, number> = {};

@@ -345,15 +345,51 @@ pub enum Where {
     Folder { account: String, name: String },
 }
 
-/// Письма места, новые сверху, по 50; с запросом — найденные.
-#[tauri::command]
-pub fn messages(state: State<'_, AppState>, place: Where, query: String, before: Option<(i64, i64)>) -> Res<maildb::Page> {
-    let place = match place {
+fn place_of(w: Where) -> Res<maildb::Place> {
+    Ok(match w {
         Where::Role { role } => maildb::Place::Role(maildb::role_from_code(&role).ok_or("неизвестная папка")?),
         Where::Folder { account, name } => maildb::Place::Folder { account, name },
-    };
+    })
+}
+
+/// Письма места, новые сверху, по 50; с запросом — найденные; с фильтрами — подходящие.
+#[tauri::command]
+pub fn messages(state: State<'_, AppState>, place: Where, query: String, before: Option<(i64, i64)>, filter: Option<maildb::Filter>) -> Res<maildb::Page> {
+    let place = place_of(place)?;
     let st = state.store()?;
-    maildb::list(st.conn(), &place, &query, before, 50).map_err(err)
+    maildb::list_filtered(st.conn(), &place, &query, &filter.unwrap_or_default(), before, 50).map_err(err)
+}
+
+/// Найденное поиском на сервере и ящики, где искать не получилось (нет связи, сервер не умеет).
+#[derive(Serialize)]
+pub struct ServerFound {
+    rows: Vec<maildb::Row>,
+    failed: Vec<(String, String)>,
+}
+
+/// Поиск по тексту писем на серверах ящиков — находит и письма, которых целиком на устройстве нет.
+#[tauri::command]
+pub async fn messages_server(state: State<'_, AppState>, place: Where, query: String, filter: Option<maildb::Filter>) -> Res<ServerFound> {
+    let place = place_of(place)?;
+    let filter = filter.unwrap_or_default();
+    let accounts: Vec<Account> = state.store()?.list(account::KIND).map_err(err)?;
+    let store = state.store.clone();
+    let mut ids = Vec::new();
+    let mut failed = Vec::new();
+    for a in &accounts {
+        if let maildb::Place::Folder { account, .. } = &place {
+            if *account != account::id_of(&a.email) {
+                continue;
+            }
+        }
+        match mailsync::search_server(&store, a, &place, filter.everywhere, &query).await {
+            Ok(found) => ids.extend(found),
+            Err(e) => failed.push((a.email.clone(), e.to_string())),
+        }
+    }
+    let st = state.store()?;
+    let rows = maildb::list_filtered(st.conn(), &maildb::Place::Ids(ids), "", &maildb::Filter { everywhere: false, ..filter }, None, 200).map_err(err)?.rows;
+    Ok(ServerFound { rows, failed })
 }
 
 /// Непрочитанные по общим папкам — для меню.

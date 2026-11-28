@@ -244,6 +244,31 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(())
 }
 
+/// Поиск по тексту писем на сервере ящика — в папках места (или везде, кроме «Спама» и «Корзины»).
+/// Находит и письма, которых целиком на устройстве нет. Возвращает номера писем в базе.
+pub async fn search_server(store: &Mutex<Store>, account: &Account, place: &maildb::Place, everywhere: bool, query: &str) -> Result<Vec<i64>, Error> {
+    let id = account::id_of(&account.email);
+    let folders = with_db(store, |db| maildb::search_folders(db, &id, place, everywhere))?;
+    let words = crate::search::server_words(query);
+    if folders.is_empty() || words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut session = crate::remote::session(account).await?;
+    let mut ids = Vec::new();
+    let mut result = Ok(());
+    for folder in &folders {
+        match crate::remote::search_text(&mut session, &account.imap, folder, &words).await {
+            Ok(uids) => ids.extend(with_db(store, |db| maildb::ids_by_uids(db, &id, folder, &uids))?),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    crate::remote::logout(session).await;
+    result.map(|()| ids)
+}
+
 /// Номера писем для запроса: подряд идущие — диапазоном, «101:104,200».
 fn uid_set(uids: &[u32]) -> String {
     let mut sorted = uids.to_vec();
