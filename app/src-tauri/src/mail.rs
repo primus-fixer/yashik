@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use yashik_core::account::{self, Account, Provider};
-use yashik_core::{maildb, mailsync};
+use yashik_core::mailsync::Options;
+use yashik_core::{maildb, mailsync, queue};
 
 /// Ящик для экрана — без пароля.
 #[derive(Serialize)]
@@ -68,20 +69,57 @@ pub async fn account_add(state: State<'_, AppState>, mail: State<'_, Mail>, inpu
     if state.store()?.get::<Account>(account::KIND, &id).map_err(err)?.is_some() {
         return Err(format!("{email} уже подключён"));
     }
-    let (servers, smtp) = match input.provider {
+    let (servers, smtp, login) = match input.provider {
+        // «Другая почта» без серверов — найти их по адресу (настройки службы, база Thunderbird, догадка).
+        Provider::Other if input.imap.trim().is_empty() && input.smtp.trim().is_empty() => {
+            let found = yashik_core::autoconfig::find(&email).await?;
+            (vec![found.imap], found.smtp, found.login)
+        }
         Provider::Other => (
             vec![account::parse_server(&input.imap, 993).ok_or("Укажите сервер IMAP, например imap.example.ru")?],
             account::parse_server(&input.smtp, 465).ok_or("Укажите сервер SMTP, например smtp.example.ru")?,
+            email.clone(),
         ),
-        p => (p.imap(), p.smtp().ok_or("нет сервера отправки")?),
+        p => (p.imap(), p.smtp().ok_or("нет сервера отправки")?, email.clone()),
     };
-    let draft = Account { email: email.clone(), name: input.name.trim().to_string(), provider: input.provider, imap: servers[0].clone(), smtp, login: email, password };
+    let draft = Account { email: email.clone(), name: input.name.trim().to_string(), provider: input.provider, imap: servers[0].clone(), smtp, login, password };
     let (imap, folders) = yashik_core::imap::check(&draft, &servers).await.map_err(|e| e.to_string())?;
     let account = Account { imap, ..draft };
     state.store()?.put(account::KIND, &id, &account).map_err(err)?;
     // Сразу загрузить письма нового ящика.
     mail.wake.notify_one();
     Ok(Added { account: view(&account), folders: folders.len() })
+}
+
+/// Изменения ящика с экрана: имя в письмах и, если ввели, новый пароль приложения.
+#[derive(Deserialize)]
+pub struct AccountChange {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    password: String,
+}
+
+/// Изменить ящик: имя в письмах и пароль приложения (например, старый отозвали). Новый пароль сначала
+/// проверяется входом. Изменения уходят на другие устройства вместе с записью ящика.
+#[tauri::command]
+pub async fn account_update(state: State<'_, AppState>, mail: State<'_, Mail>, change: AccountChange) -> Res<AccountView> {
+    let mut a: Account = state.store()?.get(account::KIND, &change.id).map_err(err)?.ok_or("Этот ящик уже отключён")?;
+    a.name = change.name.trim().to_string();
+    let password = a.provider.clean_password(&change.password);
+    if !password.is_empty() {
+        let servers = match a.provider {
+            Provider::Other => vec![a.imap.clone()],
+            p => p.imap(),
+        };
+        let candidate = Account { password, ..a.clone() };
+        let (imap, _) = yashik_core::imap::check(&candidate, &servers).await.map_err(|e| e.to_string())?;
+        a = Account { imap, ..candidate };
+    }
+    state.store()?.put(account::KIND, &change.id, &a).map_err(err)?;
+    mail.wake();
+    Ok(view(&a))
 }
 
 /// Отключить ящик на всех устройствах. Письма на сервере остаются; на этом устройстве — стираются.
@@ -111,9 +149,11 @@ pub fn mail_page(app: tauri::AppHandle, provider: Provider, page: String) -> Res
 /// Как часто загружать письма, пока приложение открыто. Мгновенные уведомления — на следующих этапах.
 const EVERY: Duration = Duration::from_secs(300);
 
-/// Загрузка писем: при запуске, раз в 5 минут, после подключения ящика и по кнопке.
+/// Загрузка писем: при запуске, раз в 5 минут, после подключения ящика и по кнопке. Действия с письмами
+/// (отметки, удаление, черновики, отправка без связи) уходят на сервер отдельным быстрым проходом очереди.
 pub struct Mail {
     wake: tokio::sync::Notify,
+    jobs: tokio::sync::Notify,
     status: Mutex<Status>,
 }
 
@@ -128,16 +168,25 @@ pub struct Status {
     new: usize,
     /// Ящики, которые не загрузились: адрес и что сказать.
     errors: Vec<(String, String)>,
+    /// Ждёт связи: письма к отправке и другие действия.
+    waiting: queue::Waiting,
+    /// Что сервер не принял: письмо не отправилось, письмо не удалилось…
+    refused: Vec<String>,
 }
 
 impl Mail {
     pub fn new() -> Mail {
-        Mail { wake: tokio::sync::Notify::new(), status: Mutex::new(Status::default()) }
+        Mail { wake: tokio::sync::Notify::new(), jobs: tokio::sync::Notify::new(), status: Mutex::new(Status::default()) }
     }
 
-    /// Проверить почту сейчас — после отправки, удаления, сохранения черновика.
+    /// Проверить почту сейчас — после подключения ящика, смены настройки хранения.
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    /// Отправить на сервер действия из очереди — сразу после того, как их сделали на устройстве.
+    pub fn jobs(&self) {
+        self.jobs.notify_one();
     }
 
     fn update(&self, app: &AppHandle, f: impl FnOnce(&mut Status)) {
@@ -152,23 +201,44 @@ impl Mail {
 
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let mut full = true;
         loop {
-            run(&app).await;
+            run(&app, full).await;
             let mail = app.state::<Mail>();
-            tokio::select! {
-                _ = mail.wake.notified() => {}
-                _ = tokio::time::sleep(EVERY) => {}
-            }
+            full = tokio::select! {
+                _ = mail.wake.notified() => true,
+                _ = mail.jobs.notified() => false,
+                _ = tokio::time::sleep(EVERY) => true,
+            };
         }
     });
+}
+
+/// Настройка «Письма целиком на устройстве» — у каждого устройства своя (не уходит на другие).
+const KEEP: &str = "mail.keep";
+
+/// Сколько хранить: month, half, year, all. По умолчанию — месяц.
+fn keep(state: &AppState) -> String {
+    state.store().ok().and_then(|st| st.meta(KEEP).ok().flatten()).filter(|k| ["month", "half", "year", "all"].contains(&k.as_str())).unwrap_or_else(|| "month".into())
+}
+
+fn options(keep: &str) -> Options {
+    let days = match keep {
+        "all" => return Options { since: None, max_size: mailsync::MAX_SIZE },
+        "year" => 366,
+        "half" => 183,
+        _ => 31,
+    };
+    Options { since: Some(mailsync::now() - days * 24 * 3600), max_size: mailsync::MAX_SIZE }
 }
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Одна загрузка всех ящиков. Пока приложение заблокировано, письма не загружаются.
-async fn run(app: &AppHandle) {
+/// Проход по ящикам: сначала очередь действий, потом (`full`) загрузка писем. Пока приложение
+/// заблокировано, ничего не делается.
+async fn run(app: &AppHandle, full: bool) {
     let state = app.state::<AppState>();
     let accounts: Vec<Account> = {
         let Ok(mut st) = state.store() else { return };
@@ -184,28 +254,76 @@ async fn run(app: &AppHandle) {
         return;
     }
     let mail = app.state::<Mail>();
+    let store = state.store.clone();
+    let waiting = || state.store().ok().and_then(|st| queue::waiting(st.conn()).ok()).unwrap_or_default();
+    // Очередь — у ящиков, где в ней что-то есть.
+    let busy: Vec<String> = state.store().ok().and_then(|st| queue::accounts(st.conn()).ok()).unwrap_or_default();
+    let mut refused = Vec::new();
+    for a in accounts.iter().filter(|a| busy.contains(&account::id_of(&a.email))) {
+        if let Ok(ran) = queue::run_account(&store, a).await {
+            refused.extend(ran.refused);
+        }
+    }
+    if !full {
+        let w = waiting();
+        mail.update(app, |s| {
+            s.waiting = w;
+            s.refused.extend(refused);
+        });
+        return;
+    }
     mail.update(app, |s| {
         s.running = true;
         s.progress = None;
+        s.waiting = waiting();
+        s.refused = refused;
     });
-    let store = state.store.clone();
+    let opts = options(&keep(&state));
     let mut errors = Vec::new();
     let mut new = 0;
     for a in &accounts {
         let handle = app.clone();
         let progress = move |p: mailsync::Progress| handle.state::<Mail>().update(&handle, |s| s.progress = Some(p));
-        match mailsync::sync_account(&store, a, &progress).await {
+        match mailsync::sync_account(&store, a, &opts, &progress).await {
             Ok(stats) => new += stats.new,
             Err(e) => errors.push((a.email.clone(), e.to_string())),
         }
     }
+    let w = waiting();
     mail.update(app, |s| {
         s.running = false;
         s.progress = None;
         s.last = Some(now());
         s.new = new;
         s.errors = errors;
+        s.waiting = w;
     });
+}
+
+/// Хранение на устройстве: сколько писем целиком и сколько места занимает почта.
+#[derive(Serialize)]
+pub struct Storage {
+    keep: String,
+    #[serde(flatten)]
+    usage: maildb::Usage,
+}
+
+#[tauri::command]
+pub fn storage_get(state: State<'_, AppState>) -> Res<Storage> {
+    let k = keep(&state);
+    let st = state.store()?;
+    Ok(Storage { keep: k, usage: maildb::usage(st.conn()).map_err(err)? })
+}
+
+/// Сменить, сколько писем хранить целиком: month, half, year, all. Загрузка или чистка — сразу.
+#[tauri::command]
+pub fn storage_set(state: State<'_, AppState>, mail: State<'_, Mail>, keep: String) -> Res<()> {
+    if !["month", "half", "year", "all"].contains(&keep.as_str()) {
+        return Err("неизвестная настройка хранения".into());
+    }
+    state.store()?.set_meta(KEEP, &keep).map_err(err)?;
+    mail.wake();
+    Ok(())
 }
 
 #[tauri::command]

@@ -261,21 +261,26 @@ pub async fn send(account: &Account, built: &Built) -> Result<(), Error> {
 }
 
 /// Отправить через готовый транспорт (в проверках — без шифрования, на свой компьютер).
-pub async fn deliver<T: AsyncTransport>(transport: &T, account: &Account, built: &Built) -> Result<(), Error>
-where
-    T::Error: std::fmt::Display,
-{
+pub async fn deliver<T: AsyncTransport<Error = lettre::transport::smtp::Error>>(transport: &T, account: &Account, built: &Built) -> Result<(), Error> {
     let from = account.email.parse().map_err(|e| Error::Other(format!("адрес отправителя: {e}")))?;
     let to = built.recipients.iter().map(|r| r.parse()).collect::<Result<Vec<_>, _>>().map_err(|e| Error::Other(format!("адрес получателя: {e}")))?;
     let envelope = Envelope::new(Some(from), to).map_err(|e| Error::Other(format!("конверт письма: {e}")))?;
-    transport.send_raw(&envelope, &built.raw).await.map(|_| ()).map_err(|e| {
-        let text = e.to_string();
-        if text.contains("535") || text.to_lowercase().contains("authentication") {
-            Error::Login(format!("Сервер отправки {} не пустил: {text}. {}", account.smtp.host, account.provider.login_hint()))
-        } else {
-            Error::Network(format!("Письмо не ушло через {}: {text}", account.smtp.host))
-        }
-    })
+    transport.send_raw(&envelope, &built.raw).await.map(|_| ()).map_err(|e| smtp_error(account, &e))
+}
+
+/// Ошибка отправки: не пустил — `Login`; отказ сервера (5xx: нет такого адреса, письмо слишком большое) —
+/// `Other`, повторять бесполезно; остальное (нет связи, сервер занят, 4xx) — `Network`: письмо подождёт связи.
+fn smtp_error(account: &Account, e: &lettre::transport::smtp::Error) -> Error {
+    let text = e.to_string();
+    let code = e.status().map(|c| c.to_string()).unwrap_or_default();
+    let host = &account.smtp.host;
+    if code.starts_with("535") || code.starts_with("534") || code.starts_with("530") || text.to_lowercase().contains("authentication") {
+        Error::Login(format!("Сервер отправки {host} не пустил: {text}. {}", account.provider.login_hint()))
+    } else if e.is_permanent() || e.is_client() || e.is_response() {
+        Error::Other(format!("Сервер {host} не принял письмо: {text}"))
+    } else {
+        Error::Network(format!("Письмо не ушло через {host}: {text}"))
+    }
 }
 
 #[cfg(test)]

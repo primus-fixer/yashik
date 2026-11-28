@@ -19,9 +19,14 @@ pub async fn logout<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(mut s: Ses
     let _ = tokio::time::timeout(imap::WAIT, s.logout()).await;
 }
 
+/// Ошибка действия: оборвалась связь — `Network` (действие стоит повторить, когда связь будет), сервер
+/// ответил отказом — `Other` (повторять бесполезно).
 fn failed(server: &Server, what: &str) -> impl FnOnce(async_imap::error::Error) -> Error {
     let text = format!("{}: {what}", server.host);
-    move |e| Error::Other(format!("{text} ({e})"))
+    move |e| match e {
+        async_imap::error::Error::Io(_) | async_imap::error::Error::ConnectionLost => Error::Network(format!("{text} — связь оборвалась ({e})")),
+        _ => Error::Other(format!("{text} ({e})")),
+    }
 }
 
 /// Письмо целиком. Отметку «прочитано» не ставит — это [`set_flag`].

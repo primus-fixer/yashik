@@ -1,6 +1,6 @@
 // Демо в браузере (`npm run dev`): те же команды, что у приложения, но в памяти — для разработки экранов
 // без Tauri. Связи по Wi-Fi и облака здесь нет: разделы показывают, как они выглядят.
-import type { AccountView, Api, Draft, LetterView, LockStatus, MessageRow } from './api';
+import type { AccountView, Api, Draft, Keep, LetterView, LockStatus, MessageRow } from './api';
 import { providerOf } from './providers';
 import type { CloudStatus, LanView } from '@primus-fixer/kit/ui';
 
@@ -52,20 +52,23 @@ let cloud: CloudStatus = { ...CLOUD_OFF };
 // Ящики: в демо вход «проверяется» без сети; пароль «wrong» — как будто сервер не пустил.
 let accounts: AccountView[] = [];
 
+// Сколько писем хранить целиком (настройка устройства).
+let keep: Keep = 'month';
+
 // Письма-образцы для экранов: появляются, когда подключён хотя бы один ящик.
-const SAMPLE: [string, string, string, number, boolean, boolean][] = [
-  ['inbox', 'Андрей Щукин', 'Отчёт за ноябрь', 0.1, false, true],
-  ['inbox', 'Юлия Петрова', 'Встреча в пятницу переносится', 3, false, false],
-  ['inbox', 'Яндекс 360', 'Безопасность аккаунта: новый вход', 26, true, false],
-  ['inbox', 'Ozon', 'Ваш заказ доставлен', 50, true, false],
-  ['inbox', 'Сергей', 'Re: Фотографии с дачи', 120, true, true],
-  ['sent', 'Андрей Щукин', 'Re: Отчёт за октябрь', 30, true, false],
-  ['drafts', 'Юлия Петрова', 'Список на субботу', 5, true, false],
-  ['junk', 'Lottery Winner', 'Вы выиграли миллион!', 70, false, false],
+const SAMPLE: [string, string, string, number, boolean, boolean, string, number][] = [
+  ['inbox', 'Андрей Щукин', 'Re: Отчёт за ноябрь', 0.1, false, true, 'Добрый день! Во вложении — отчёт за ноябрь. Итоги — в таблице.', 3],
+  ['inbox', 'Юлия Петрова', 'Встреча в пятницу переносится', 3, false, false, 'Коллеги, встреча переносится на 15:00, ссылка та же.', 1],
+  ['inbox', 'Яндекс 360', 'Безопасность аккаунта: новый вход', 26, true, false, 'В ваш аккаунт выполнен вход с нового устройства.', 1],
+  ['inbox', 'Ozon', 'Ваш заказ доставлен', 50, true, false, '', 1],
+  ['inbox', 'Сергей', 'Re: Фотографии с дачи', 120, true, true, 'Отправляю остальные фотографии, смотри во вложении.', 2],
+  ['sent', 'Андрей Щукин', 'Re: Отчёт за октябрь', 30, true, false, 'Спасибо, всё получил.', 1],
+  ['drafts', 'Юлия Петрова', 'Список на субботу', 5, true, false, '', 1],
+  ['junk', 'Lottery Winner', 'Вы выиграли миллион!', 70, false, false, '', 1],
 ];
 const sample = (): MessageRow[] =>
   accounts.length
-    ? SAMPLE.map(([role, who, subject, hours, seen, attachments], i) => ({
+    ? SAMPLE.map(([role, who, subject, hours, seen, attachments, snippet, count], i) => ({
         id: i + 1,
         account: accounts[0].id,
         folder: role,
@@ -75,8 +78,16 @@ const sample = (): MessageRow[] =>
         subject,
         flags: { seen, flagged: false, answered: false },
         attachments,
+        snippet,
+        count,
       }))
     : [];
+
+/** Ранние письма цепочки «Отчёт за ноябрь» (последнее — письмо 1 из SAMPLE). */
+const EARLIER: { id: number; who: string; addr: string; role: string; hours: number; subject: string; text: string }[] = [
+  { id: 101, who: 'Вы', addr: 'me@example.com', role: 'sent', hours: 50, subject: 'Отчёт за ноябрь', text: 'Андрей, пришлите, пожалуйста, отчёт за ноябрь до пятницы.' },
+  { id: 102, who: 'Андрей Щукин', addr: 'shchukin@example.com', role: 'inbox', hours: 26, subject: 'Re: Отчёт за ноябрь', text: 'Добрый день! Пришлю завтра к вечеру, сейчас сверяю цифры.' },
+];
 const TITLES = { yandex: 'Яндекс', gmail: 'Gmail', mailru: 'Mail.ru', other: 'Другая почта' } as const;
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -164,13 +175,20 @@ export const demo: Api = {
     if (accounts.some((a) => a.id === id)) throw `${email} уже подключён`;
     if (input.password.trim() === 'wrong') throw 'Сервер не пустил: неверный пароль приложения (демо).';
     const provider = input.provider ?? providerOf(email);
-    const imap = { yandex: 'imap.yandex.ru', gmail: 'imap.gmail.com', mailru: 'imap.mail.ru', other: input.imap.trim() || 'imap.example.ru' }[provider];
+    const imap = { yandex: 'imap.yandex.ru', gmail: 'imap.gmail.com', mailru: 'imap.mail.ru', other: input.imap.trim() || `imap.${email.split('@')[1]}` }[provider];
     const account: AccountView = { id, email, name: input.name.trim(), provider, title: TITLES[provider], imap };
     accounts = [...accounts, account];
     return { account, folders: 7 };
   },
   accountRemove: async (id) => {
     accounts = accounts.filter((a) => a.id !== id);
+  },
+  accountUpdate: async ({ id, name, password }) => {
+    if (password.trim() === 'wrong') throw 'Сервер не пустил: неверный пароль приложения (демо).';
+    accounts = accounts.map((a) => (a.id === id ? { ...a, name: name.trim() } : a));
+    const a = accounts.find((x) => x.id === id);
+    if (!a) throw 'Этот ящик уже отключён';
+    return a;
   },
   mailPage: async () => undefined,
   messages: async (place, query) => {
@@ -184,11 +202,26 @@ export const demo: Api = {
     for (const r of sample()) if (!r.flags.seen) out[r.folder] = (out[r.folder] ?? 0) + 1;
     return out;
   },
-  mailStatus: async () => ({ running: false, progress: null, last: now(), new: 0, errors: [] }),
+  mailStatus: async () => ({ running: false, progress: null, last: now(), new: 0, errors: [], waiting: { letters: 0, actions: 0 }, refused: [] }),
+  storageGet: async () => ({ keep, letters: accounts.length ? 1_240 : 0, bodies: accounts.length ? 312 : 0, body_bytes: accounts.length ? 48_300_000 : 0, db_bytes: accounts.length ? 61_000_000 : 4_000_000 }),
+  storageSet: async (k) => {
+    keep = k;
+  },
   mailSyncNow: async () => undefined,
   onMail: quiet,
-  letterOpen: async (id, images) => {
+  threadOpen: async (id) => {
     const r = sample().find((x) => x.id === id);
+    if (!r) throw 'Письма нет';
+    const of = (x: MessageRow) => ({ id: x.id, account: accounts[0]?.email ?? '', role: x.folder, date: x.date, from: { name: x.who, addr: 'demo@example.com' }, recipients: 'Вы', subject: x.subject, flags: x.flags, attachments: x.attachments, snippet: x.snippet });
+    if (id !== 1) return [of(r)];
+    const earlier = EARLIER.map((e) => ({ id: e.id, account: accounts[0]?.email ?? '', role: e.role, date: Math.floor(Date.now() / 1000 - e.hours * 3600), from: { name: e.who, addr: e.addr }, recipients: e.role === 'sent' ? 'Андрей Щукин' : 'Вы', subject: e.subject, flags: { seen: true, flagged: false, answered: false }, attachments: false, snippet: e.text }));
+    return [...earlier, of(r)];
+  },
+  letterOpen: async (id, images) => {
+    const e = EARLIER.find((x) => x.id === id);
+    const r =
+      sample().find((x) => x.id === id) ??
+      (e && { id: e.id, account: '', folder: e.role, uid: e.id, date: Math.floor(Date.now() / 1000 - e.hours * 3600), who: e.who, subject: e.subject, flags: { seen: true, flagged: false, answered: false }, attachments: false, snippet: e.text, count: 3 });
     if (!r) throw 'Письма нет';
     const html =
       id === 1
@@ -200,8 +233,8 @@ export const demo: Api = {
       role: r.folder,
       flags: { ...r.flags, seen: true },
       subject: r.subject,
-      from: { name: r.who, addr: 'demo@example.com' },
-      to: [{ name: 'Вы', addr: accounts[0]?.email ?? 'me@example.com' }],
+      from: { name: r.who, addr: e ? e.addr : 'demo@example.com' },
+      to: e?.role === 'sent' ? [{ name: 'Андрей Щукин', addr: 'shchukin@example.com' }] : [{ name: 'Вы', addr: accounts[0]?.email ?? 'me@example.com' }],
       cc: [],
       bcc: [],
       reply_to: [],
@@ -209,7 +242,7 @@ export const demo: Api = {
       date_text: new Date(r.date * 1000).toLocaleString('ru-RU'),
       message_id: `demo-${id}@example.com`,
       references: [],
-      text: 'Добрый день!\n\nПисьмо-образец демо: в приложении здесь будет текст настоящего письма — https://example.com\n\nС уважением,\n' + r.who,
+      text: e ? e.text : 'Добрый день!\n\nПисьмо-образец демо: в приложении здесь будет текст настоящего письма — https://example.com\n\nС уважением,\n' + r.who,
       html,
       images_blocked: id === 1 && !images,
       attachments: r.attachments ? [{ index: 0, name: 'отчёт.pdf', mime: 'application/pdf', size: 184_320 }] : [],
@@ -229,6 +262,7 @@ export const demo: Api = {
   composeDraft: async (id) => ({ ...blank(), subject: sample().find((x) => x.id === id)?.subject ?? '', replaces: id }),
   composeSend: async (d) => {
     if (!d.to.trim() && !d.cc.trim() && !d.bcc.trim()) throw 'Кому отправить? Впишите адрес';
+    return { queued: false };
   },
   composeSave: async () => undefined,
   contacts: async (prefix) => {

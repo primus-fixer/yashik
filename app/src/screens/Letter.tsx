@@ -1,12 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
-import { api, message, type LetterView, type Person } from '../api';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { api, message, type LetterView, type Person, type ThreadLetter } from '../api';
 import { Header, Icon } from '../ui';
 
 const fullDate = (ts: number) => new Date(ts * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 
+/** Коротко: сегодня — время, в этом году — день и месяц, раньше — дата. */
+const shortDate = (ts: number) => {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+  return d.toLocaleDateString('ru-RU');
+};
+
 const size = (n: number) => (n < 1024 ? `${n} Б` : n < 1024 * 1024 ? `${Math.round(n / 1024)} КБ` : `${(n / 1024 / 1024).toFixed(1).replace('.', ',')} МБ`);
 
 const who = (p: Person) => p.name || p.addr;
+
+/** «Re: Re: Отчёт» → «Отчёт»: тема цепочки — без приставок ответа и пересылки. */
+const bare = (s: string) => s.replace(/^\s*((re|fwd?|ответ|пересл)\s*(\[\d+\])?\s*:\s*)+/i, '').trim();
 
 /** Текст письма со ссылками, которые открываются в браузере. */
 function Text({ text }: { text: string }) {
@@ -59,20 +71,25 @@ body{padding:16px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0
   return <iframe ref={frame} className="letter-frame" title="Письмо" sandbox="allow-same-origin" srcDoc={doc} onLoad={fit} />;
 }
 
-type Props = {
+type Mode = 'reply' | 'all' | 'forward';
+
+type BodyProps = {
   id: number;
+  /** Одно письмо — тема, кнопки «важное» и «удалить» в заголовке экрана; в цепочке — у каждого письма. */
+  single: boolean;
   onBack: () => void;
-  /** Ответить, ответить всем, переслать — открыть новое письмо. */
-  onCompose: (mode: 'reply' | 'all' | 'forward') => void;
-  /** Письмо удалено — вернуться к списку. */
-  onDeleted: () => void;
+  onCompose: (mode: Mode, id: number) => void;
+  onDeleted: (id: number) => void;
+  /** Письмо открылось — прочитано; отметки поменялись. */
+  onFlags?: (id: number, flags: LetterView['flags']) => void;
   toast: (text: string) => void;
-  /** Подключено несколько ящиков — показать, в каком письмо. */
   several: boolean;
+  /** Заголовок письма в цепочке: нажатие сворачивает его. */
+  head?: ReactNode;
 };
 
-/** Открытое письмо: от кого и кому, текст или безопасный HTML, вложения, ответ и пересылка. */
-export default function Letter({ id, onBack, onCompose, onDeleted, toast, several }: Props) {
+/** Письмо целиком: кто и кому, картинки по нажатию, текст или HTML, вложения, ответ. */
+function LetterBody({ id, single, onBack, onCompose, onDeleted, onFlags, toast, several, head }: BodyProps) {
   const [l, setL] = useState<LetterView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [images, setImages] = useState(false);
@@ -81,12 +98,17 @@ export default function Letter({ id, onBack, onCompose, onDeleted, toast, severa
   useEffect(() => {
     let live = true;
     api.letterOpen(id, images).then(
-      (v) => live && setL(v),
+      (v) => {
+        if (!live) return;
+        setL(v);
+        onFlags?.(id, v.flags);
+      },
       (e) => live && setError(message(e)),
     );
     return () => {
       live = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, images]);
 
   const act = (f: () => Promise<unknown>, done?: () => void) => {
@@ -97,49 +119,59 @@ export default function Letter({ id, onBack, onCompose, onDeleted, toast, severa
       .finally(() => setBusy(false));
   };
 
-  const others = l ? [...l.to, ...l.cc].filter((p) => p.addr.toLowerCase() !== l.account.toLowerCase()) : [];
-  return (
-    <div className="stack letter">
-      <Header
-        title=""
-        onBack={onBack}
-        right={
-          l && (
-            <span className="topbar-tools">
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label={l.flags.flagged ? 'Снять отметку «важное»' : 'Отметить важным'}
-                aria-pressed={l.flags.flagged}
-                disabled={busy}
-                onClick={() => act(() => api.letterFlag(id, 'flagged', !l.flags.flagged).then((flags) => setL({ ...l, flags })))}
-              >
-                <Icon name="star" size={22} style={l.flags.flagged ? { color: 'var(--work)', fill: 'currentColor' } : undefined} />
-              </button>
-              <button type="button" className="icon-btn" aria-label={l.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} disabled={busy} onClick={() => act(() => api.letterDelete(id), onDeleted)}>
-                <Icon name="trash" size={22} />
-              </button>
-            </span>
+  const tools = l && (
+    <span className="topbar-tools">
+      <button
+        type="button"
+        className="icon-btn"
+        aria-label={l.flags.flagged ? 'Снять отметку «важное»' : 'Отметить важным'}
+        aria-pressed={l.flags.flagged}
+        disabled={busy}
+        onClick={() =>
+          act(() =>
+            api.letterFlag(id, 'flagged', !l.flags.flagged).then((flags) => {
+              setL({ ...l, flags });
+              onFlags?.(id, flags);
+            }),
           )
         }
-      />
+      >
+        <Icon name="star" size={22} style={l.flags.flagged ? { color: 'var(--work)', fill: 'currentColor' } : undefined} />
+      </button>
+      <button type="button" className="icon-btn" aria-label={l.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} disabled={busy} onClick={() => act(() => api.letterDelete(id), () => onDeleted(id))}>
+        <Icon name="trash" size={22} />
+      </button>
+    </span>
+  );
+
+  const others = l ? [...l.to, ...l.cc].filter((p) => p.addr.toLowerCase() !== l.account.toLowerCase()) : [];
+  return (
+    <>
+      {single && <Header title="" onBack={onBack} right={tools} />}
+      {head}
       {error && <p className="warn-text">{error}</p>}
       {!l && !error && <p className="muted">Открываю письмо…</p>}
       {l && (
         <>
           <div className="stack-s">
-            <h1 className="letter-subject">{l.subject || '(без темы)'}</h1>
+            {single && <h1 className="letter-subject">{l.subject || '(без темы)'}</h1>}
             <div className="letter-meta">
-              <p>
-                <b>{who(l.from)}</b>
-                {l.from.name && <span className="muted"> {l.from.addr}</span>}
-              </p>
+              {single && (
+                <p>
+                  <b>{who(l.from)}</b>
+                  {l.from.name && <span className="muted"> {l.from.addr}</span>}
+                </p>
+              )}
               {l.to.length > 0 && <p className="small muted">кому: {l.to.map(who).join(', ')}</p>}
               {l.cc.length > 0 && <p className="small muted">копия: {l.cc.map(who).join(', ')}</p>}
-              <p className="small muted">
-                {l.date ? fullDate(l.date) : ''}
-                {several && ` · ${l.account}`}
-              </p>
+              {single ? (
+                <p className="small muted">
+                  {l.date ? fullDate(l.date) : ''}
+                  {several && ` · ${l.account}`}
+                </p>
+              ) : (
+                several && <p className="small muted">{l.account}</p>
+              )}
             </div>
           </div>
 
@@ -172,20 +204,127 @@ export default function Letter({ id, onBack, onCompose, onDeleted, toast, severa
           )}
 
           <div className="key-actions letter-actions">
-            <button type="button" className="btn primary small" onClick={() => onCompose('reply')}>
+            <button type="button" className="btn primary small" onClick={() => onCompose('reply', id)}>
               Ответить
             </button>
             {others.length > 1 && (
-              <button type="button" className="btn line small" onClick={() => onCompose('all')}>
+              <button type="button" className="btn line small" onClick={() => onCompose('all', id)}>
                 Ответить всем
               </button>
             )}
-            <button type="button" className="btn line small" onClick={() => onCompose('forward')}>
+            <button type="button" className="btn line small" onClick={() => onCompose('forward', id)}>
               Переслать
             </button>
+            {!single && <span className="letter-tools">{tools}</span>}
           </div>
         </>
       )}
+    </>
+  );
+}
+
+type Props = {
+  id: number;
+  onBack: () => void;
+  /** Ответить, ответить всем, переслать — открыть новое письмо. */
+  onCompose: (mode: Mode, id: number) => void;
+  /** Цепочка опустела (письмо удалено) — вернуться к списку. */
+  onDeleted: () => void;
+  toast: (text: string) => void;
+  /** Подключено несколько ящиков — показать, в каком письмо. */
+  several: boolean;
+};
+
+const plural = (n: number) => {
+  const d = n % 10;
+  const h = n % 100;
+  if (d === 1 && h !== 11) return 'письмо';
+  if (d >= 2 && d <= 4 && (h < 12 || h > 14)) return 'письма';
+  return 'писем';
+};
+
+/** Открытое письмо, а если оно в цепочке — вся цепочка: непрочитанные и последнее развёрнуты, остальные — строкой. */
+export default function Letter({ id, onBack, onCompose, onDeleted, toast, several }: Props) {
+  const [items, setItems] = useState<ThreadLetter[] | null>(null);
+  const [open, setOpen] = useState<number[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    api.threadOpen(id).then(
+      (list) => {
+        if (!live) return;
+        setItems(list);
+        setOpen(list.filter((l, i) => !l.flags.seen || l.id === id || i === list.length - 1).map((l) => l.id));
+      },
+      (e) => live && setError(message(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [id]);
+
+  const deleted = (gone: number) => {
+    const rest = (items ?? []).filter((l) => l.id !== gone);
+    if (rest.length === 0) return onDeleted();
+    toast('Письмо удалено');
+    setItems(rest);
+  };
+  const flags = (lid: number, f: ThreadLetter['flags']) => setItems((list) => list && list.map((l) => (l.id === lid ? { ...l, flags: f } : l)));
+  const toggle = (lid: number) => setOpen((o) => (o.includes(lid) ? o.filter((x) => x !== lid) : [...o, lid]));
+
+  if (error || !items)
+    return (
+      <div className="stack letter">
+        <Header title="" onBack={onBack} />
+        {error ? <p className="warn-text">{error}</p> : <p className="muted">Открываю письмо…</p>}
+      </div>
+    );
+
+  if (items.length === 1)
+    return (
+      <div className="stack letter">
+        <LetterBody id={items[0].id} single onBack={onBack} onCompose={onCompose} onDeleted={deleted} toast={toast} several={several} />
+      </div>
+    );
+
+  return (
+    <div className="stack letter">
+      <Header title="" onBack={onBack} />
+      <div className="stack-s">
+        <h1 className="letter-subject">{bare(items[0].subject) || '(без темы)'}</h1>
+        <p className="small muted">
+          {items.length} {plural(items.length)}
+        </p>
+      </div>
+      <div className="thread">
+        {items.map((l) => {
+          const expanded = open.includes(l.id);
+          const head = (
+            <button type="button" className={`thread-head${l.flags.seen ? '' : ' unread'}`} aria-expanded={expanded} onClick={() => toggle(l.id)}>
+              <span className="lines">
+                <span className="title">
+                  {who(l.from)}
+                  {expanded && l.from.name && <span className="muted"> {l.from.addr}</span>}
+                </span>
+                {!expanded && <span className="sub">{l.snippet || l.recipients || ' '}</span>}
+              </span>
+              <span className="mail-meta">
+                <span>{shortDate(l.date)}</span>
+                <span className="mail-icons">
+                  {l.flags.flagged && <Icon name="star" size={14} />}
+                  {l.attachments && <Icon name="clip" size={14} />}
+                </span>
+              </span>
+            </button>
+          );
+          return (
+            <section key={l.id} className={`thread-letter${expanded ? ' open' : ''}`}>
+              {expanded ? <LetterBody id={l.id} single={false} onBack={onBack} onCompose={onCompose} onDeleted={deleted} onFlags={flags} toast={toast} several={several} head={head} /> : head}
+            </section>
+          );
+        })}
+      </div>
     </div>
   );
 }

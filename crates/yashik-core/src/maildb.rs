@@ -2,7 +2,10 @@
 //! устройствами они не попадают — каждое устройство загружает письма с сервера само.
 //!
 //! - `mail_folder` — папки ящиков: назначение, UIDVALIDITY (сменился — письма папки загружаются заново);
-//! - `mail_message` — заголовки писем: от кого, кому, тема, дата, отметки, есть ли вложения;
+//! - `mail_message` — заголовки писем: от кого, кому, тема, дата, отметки, есть ли вложения, цепочка;
+//! - `mail_ref` — цепочки: каждый Message-ID (письма и тех, на которые оно отвечает) → номер цепочки;
+//! - `mail_body` — письмо целиком, когда его открыли или загрузили заранее (сколько хранить — настройка);
+//! - `mail_job` — очередь действий для сервера ([`crate::queue`]): пока нет связи, они ждут здесь;
 //! - `mail_fts` — указатель поиска (FTS5) по ключам из [`crate::search`]: номер строки = номер письма.
 
 use crate::imap::{Folder, Role};
@@ -50,10 +53,58 @@ pub fn migrate(db: &Connection) -> Result<()> {
             raw BLOB NOT NULL
         );",
     )?;
-    // Адреса получателей — для подсказок «Кому» (добавлено после первой версии таблицы).
-    let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('mail_message') WHERE name = 'recipient_addrs'")?.exists([])?;
+    // Добавлено после первой версии таблицы: адреса получателей (подсказки «Кому»), цепочки, начало текста.
+    add_column(db, "recipient_addrs", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(db, "refs", "TEXT NOT NULL DEFAULT ''")?;
+    add_column(db, "thread", "INTEGER")?;
+    add_column(db, "snippet", "TEXT NOT NULL DEFAULT ''")?;
+    // Скрыто до ответа сервера: удалённое письмо, пока удаление ждёт в очереди.
+    add_column(db, "hidden", "INTEGER NOT NULL DEFAULT 0")?;
+    // Когда письмо загружено целиком: недавно открытые старые письма остаются на устройстве ещё неделю.
+    add_column(db, "body_at", "INTEGER")?;
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS mail_message_by_thread ON mail_message (thread);
+        CREATE TABLE IF NOT EXISTS mail_ref (
+            msgid TEXT PRIMARY KEY,
+            thread INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS mail_ref_by_thread ON mail_ref (thread);
+        CREATE INDEX IF NOT EXISTS mail_message_by_msgid ON mail_message (message_id);
+        CREATE TABLE IF NOT EXISTS mail_job (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account TEXT NOT NULL,
+            job TEXT NOT NULL,
+            raw BLOB,
+            copy BLOB,
+            message INTEGER,
+            tries INTEGER NOT NULL DEFAULT 0,
+            created INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS mail_meta (
+            key TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        );",
+    )?;
+    // Версия 2 — цепочки: письмам, загруженным раньше, не хватает References. Письма на устройстве — копия
+    // сервера, поэтому их проще загрузить заново, чем дописывать: заголовки придут со следующей проверкой почты.
+    let version: i64 = db.query_row("SELECT value FROM mail_meta WHERE key = 'schema'", [], |r| r.get(0)).optional()?.unwrap_or(1);
+    if version < SCHEMA {
+        db.execute_batch(
+            "DELETE FROM mail_fts; DELETE FROM mail_body; DELETE FROM mail_message; DELETE FROM mail_ref;
+             UPDATE mail_folder SET uidvalidity = NULL;",
+        )?;
+        db.execute("INSERT OR REPLACE INTO mail_meta (key, value) VALUES ('schema', ?1)", [SCHEMA])?;
+    }
+    Ok(())
+}
+
+/// Версия таблиц писем: растёт, когда письма, загруженные раньше, надо загрузить заново.
+const SCHEMA: i64 = 2;
+
+fn add_column(db: &Connection, name: &str, decl: &str) -> Result<()> {
+    let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('mail_message') WHERE name = ?1")?.exists([name])?;
     if !has {
-        db.execute_batch("ALTER TABLE mail_message ADD COLUMN recipient_addrs TEXT NOT NULL DEFAULT ''")?;
+        db.execute_batch(&format!("ALTER TABLE mail_message ADD COLUMN {name} {decl}"))?;
     }
     Ok(())
 }
@@ -81,6 +132,8 @@ pub struct Header {
     pub subject: String,
     pub message_id: Option<String>,
     pub in_reply_to: Option<String>,
+    /// References: на какие письма цепочки это отвечает, от первого к последнему.
+    pub references: Vec<String>,
     pub flags: Flags,
     pub size: u32,
     pub attachments: bool,
@@ -159,8 +212,8 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
     let tx = db.transaction()?;
     {
         let mut ins = tx.prepare(
-            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments, recipient_addrs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments, recipient_addrs, refs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT (account, folder, uid) DO UPDATE SET seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered
              RETURNING id",
         )?;
@@ -183,14 +236,54 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
                     h.flags.answered,
                     h.size,
                     h.attachments,
-                    h.recipient_addrs
+                    h.recipient_addrs,
+                    h.references.join(" ")
                 ],
                 |r| r.get(0),
             )?;
+            let ids: Vec<&str> = h.message_id.iter().chain(h.in_reply_to.iter()).chain(h.references.iter()).map(String::as_str).filter(|i| !i.is_empty()).collect();
+            join_thread(&tx, id, &ids)?;
             fts.execute(params![id, index_text(&format!("{} {} {} {} {}", h.subject, h.from_name, h.from_addr, h.recipients, h.recipient_addrs))])?;
         }
     }
     tx.commit()
+}
+
+/// Письмо — в цепочку: в ту, где уже есть любой из его Message-ID (своё, In-Reply-To, References), а если
+/// таких несколько (ответ связал две ветки) — цепочки сливаются в одну. Ни одной — письмо начинает свою.
+/// Работает в обе стороны: ответ, пришедший раньше письма, на которое он отвечает, оставил его Message-ID.
+fn join_thread(tx: &Connection, id: i64, ids: &[&str]) -> Result<()> {
+    let mut threads: Vec<i64> = Vec::new();
+    {
+        let mut find = tx.prepare_cached("SELECT thread FROM mail_ref WHERE msgid = ?1")?;
+        for msgid in ids {
+            if let Some(t) = find.query_row([msgid], |r| r.get::<_, i64>(0)).optional()? {
+                if !threads.contains(&t) {
+                    threads.push(t);
+                }
+            }
+        }
+    }
+    let own: Option<i64> = tx.query_row("SELECT thread FROM mail_message WHERE id = ?1", [id], |r| r.get(0))?;
+    if let Some(t) = own.filter(|t| !threads.contains(t)) {
+        threads.push(t);
+    }
+    let thread = threads.iter().copied().min().unwrap_or(id);
+    for other in threads.iter().filter(|t| **t != thread) {
+        tx.execute("UPDATE mail_message SET thread = ?1 WHERE thread = ?2", params![thread, other])?;
+        tx.execute("UPDATE mail_ref SET thread = ?1 WHERE thread = ?2", params![thread, other])?;
+    }
+    let mut put = tx.prepare_cached("INSERT INTO mail_ref (msgid, thread) VALUES (?1, ?2) ON CONFLICT (msgid) DO UPDATE SET thread = excluded.thread")?;
+    for msgid in ids {
+        put.execute(params![msgid, thread])?;
+    }
+    tx.execute("UPDATE mail_message SET thread = ?1 WHERE id = ?2", params![thread, id])?;
+    Ok(())
+}
+
+/// Записи цепочек, у которых не осталось писем на устройстве.
+pub fn prune_threads(db: &Connection) -> Result<usize> {
+    db.execute("DELETE FROM mail_ref WHERE thread NOT IN (SELECT thread FROM mail_message WHERE thread IS NOT NULL)", [])
 }
 
 /// Отметки, изменившиеся на сервере.
@@ -221,7 +314,7 @@ pub fn remove(db: &mut Connection, account: &str, folder: &str, uids: &[u32]) ->
     tx.commit()
 }
 
-/// Строка списка писем.
+/// Строка списка писем: письмо, а без поиска — цепочка (её последнее письмо в этом месте).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Row {
     pub id: i64,
@@ -232,8 +325,13 @@ pub struct Row {
     /// Имя отправителя, если нет — адрес (в «Отправленных» и «Черновиках» — кому).
     pub who: String,
     pub subject: String,
+    /// Отметки строки: у цепочки «прочитано» — если прочитаны все её письма здесь, «важное» — если хоть одно.
     pub flags: Flags,
     pub attachments: bool,
+    /// Начало текста, если письмо уже загружено целиком.
+    pub snippet: String,
+    /// Сколько писем в цепочке (столько покажет открытая цепочка); у одиночного письма — 1.
+    pub count: u32,
 }
 
 /// Что показать: общую папку всех ящиков (по назначению) или папку одного ящика.
@@ -279,14 +377,20 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
         Place::Role(Role::Sent | Role::Drafts) => (false, true),
         _ => (true, false),
     };
-    let mut sql = String::from(
-        "SELECT m.id, m.account, m.folder, m.uid, m.date, m.from_name, m.from_addr, m.recipients, m.subject, m.seen, m.flagged, m.answered, m.attachments
-         FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder",
+    // Без поиска — по цепочкам (кроме «Черновиков»); с поиском — по письмам, но одно письмо, лежащее в
+    // нескольких папках (у Gmail — во «Входящих» и «Вся почта»), — одной строкой.
+    let by_thread = fts.is_none() && !matches!(place, Place::Role(Role::Drafts));
+    let key = if by_thread { "COALESCE(m.thread, m.id)" } else { "COALESCE(m.message_id, 'id:' || m.id)" };
+    let mut sql = format!(
+        "WITH p AS (
+            SELECT m.id, m.account, m.folder, m.uid, m.date, m.from_name, m.from_addr, m.recipients, m.subject, m.seen, m.flagged,
+                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread
+            FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder"
     );
     if fts.is_some() {
         sql.push_str(" JOIN mail_fts ON mail_fts.rowid = m.id");
     }
-    sql.push_str(" WHERE ");
+    sql.push_str(" WHERE m.hidden = 0 AND ");
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
     match place {
         Place::Role(role) => {
@@ -303,14 +407,23 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
         sql.push_str(" AND mail_fts MATCH ?");
         args.push(expr.to_string().into());
     }
+    sql.push_str(
+        "), g AS (
+            SELECT p.*, ROW_NUMBER() OVER w AS rn, MIN(p.seen) OVER (PARTITION BY p.grp) AS all_seen,
+                   MAX(p.flagged) OVER (PARTITION BY p.grp) AS any_flagged, MAX(p.attachments) OVER (PARTITION BY p.grp) AS any_att
+            FROM p WINDOW w AS (PARTITION BY p.grp ORDER BY p.date DESC, p.id DESC)
+        )
+        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread
+        FROM g WHERE rn = 1",
+    );
     if let Some((date, id)) = before {
-        sql.push_str(" AND (m.date < ? OR (m.date = ? AND m.id < ?))");
+        sql.push_str(" AND (date < ? OR (date = ? AND id < ?))");
         args.extend([date.into(), date.into(), id.into()]);
     }
-    sql.push_str(" ORDER BY m.date DESC, m.id DESC LIMIT ?");
+    sql.push_str(" ORDER BY date DESC, id DESC LIMIT ?");
     args.push(i64::from(limit).into());
     let mut st = db.prepare(&sql)?;
-    let out = st.query_map(rusqlite::params_from_iter(args), |r| {
+    let found = st.query_map(rusqlite::params_from_iter(args), |r| {
         let name: String = r.get(5)?;
         let addr: String = r.get(6)?;
         let recipients: String = r.get(7)?;
@@ -321,7 +434,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
         } else {
             addr
         };
-        Ok(Row {
+        let row = Row {
             id: r.get(0)?,
             account: r.get(1)?,
             folder: r.get(2)?,
@@ -331,16 +444,119 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
             subject: r.get(8)?,
             flags: Flags { seen: r.get(9)?, flagged: r.get(10)?, answered: r.get(11)? },
             attachments: r.get(12)?,
-        })
+            snippet: r.get(13)?,
+            count: 1,
+        };
+        Ok((row, r.get::<_, String>(14)?, r.get::<_, i64>(15)?))
     })?;
-    out.collect()
+    let mut out = Vec::new();
+    for item in found {
+        let (mut row, role, thread) = item?;
+        if by_thread {
+            row.count = thread_size(db, thread, &role)?;
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// Сколько писем покажет цепочка, открытая из папки с таким назначением: из «Корзины» и «Спама» — только
+/// письма оттуда, из других мест — все, кроме них. Одно письмо в нескольких папках считается один раз.
+fn thread_size(db: &Connection, thread: i64, role: &str) -> Result<u32> {
+    db.prepare_cached(&format!(
+        "SELECT COUNT(DISTINCT COALESCE(m.message_id, 'id:' || m.id)) FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
+         WHERE m.thread = ?1 AND m.hidden = 0 AND {}",
+        thread_scope(role)
+    ))?
+    .query_row([thread], |r| r.get(0))
+}
+
+/// Какие папки входят в цепочку, открытую из папки с таким назначением: условие на `f.role`.
+fn thread_scope(role: &str) -> &'static str {
+    match role {
+        "trash" => "f.role = 'trash'",
+        "junk" => "f.role = 'junk'",
+        _ => "f.role NOT IN ('trash', 'junk')",
+    }
+}
+
+/// Письмо цепочки — для экрана цепочки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadItem {
+    pub id: i64,
+    pub account: String,
+    pub role: String,
+    pub date: i64,
+    pub from_name: String,
+    pub from_addr: String,
+    pub recipients: String,
+    pub subject: String,
+    pub flags: Flags,
+    pub attachments: bool,
+    pub snippet: String,
+}
+
+/// Письма цепочки, в которой письмо `id`, от первого к последнему (правила — как у [`thread_size`]).
+/// Одно письмо в нескольких папках — один раз: то, что открыли, а иначе — не из «Вся почта».
+pub fn thread(db: &Connection, id: i64) -> Result<Vec<ThreadItem>> {
+    let Some((thread, role)) = db
+        .query_row(
+            "SELECT COALESCE(m.thread, m.id), f.role FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.id = ?1",
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(Vec::new());
+    };
+    let cond = thread_scope(&role);
+    let mut st = db.prepare(&format!(
+        "SELECT m.id, m.account, f.role, m.date, m.from_name, m.from_addr, m.recipients, m.subject, m.seen, m.flagged, m.answered,
+                m.attachments, m.snippet, COALESCE(m.message_id, 'id:' || m.id)
+         FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
+         WHERE ((m.thread = ?1 AND {cond}) OR m.id = ?2) AND m.hidden = 0
+         ORDER BY m.date, m.id"
+    ))?;
+    let rows = st.query_map(params![thread, id], |r| {
+        Ok((
+            ThreadItem {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                role: r.get(2)?,
+                date: r.get(3)?,
+                from_name: r.get(4)?,
+                from_addr: r.get(5)?,
+                recipients: r.get(6)?,
+                subject: r.get(7)?,
+                flags: Flags { seen: r.get(8)?, flagged: r.get(9)?, answered: r.get(10)? },
+                attachments: r.get(11)?,
+                snippet: r.get(12)?,
+            },
+            r.get::<_, String>(13)?,
+        ))
+    })?;
+    let mut out: Vec<(ThreadItem, String)> = Vec::new();
+    for row in rows {
+        let (item, key) = row?;
+        match out.iter_mut().find(|(_, k)| *k == key) {
+            // Та же копия письма в другой папке: оставить открытую, иначе — не из «Вся почта» и «Архива».
+            Some((kept, _)) => {
+                let rank = |i: &ThreadItem| if i.id == id { 0 } else if i.role == "all" || i.role == "archive" { 2 } else { 1 };
+                if rank(&item) < rank(kept) {
+                    *kept = item;
+                }
+            }
+            None => out.push((item, key)),
+        }
+    }
+    Ok(out.into_iter().map(|(i, _)| i).collect())
 }
 
 /// Сколько непрочитанных в общих папках — для меню.
 pub fn unread(db: &Connection) -> Result<Vec<(String, u32)>> {
     let mut st = db.prepare(
         "SELECT f.role, COUNT(*) FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
-         WHERE m.seen = 0 GROUP BY f.role",
+         WHERE m.seen = 0 AND m.hidden = 0 GROUP BY f.role",
     )?;
     let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect()
@@ -353,6 +569,8 @@ pub fn forget_account(db: &mut Connection, account: &str) -> Result<()> {
     tx.execute("DELETE FROM mail_body WHERE id IN (SELECT id FROM mail_message WHERE account = ?1)", [account])?;
     tx.execute("DELETE FROM mail_message WHERE account = ?1", [account])?;
     tx.execute("DELETE FROM mail_folder WHERE account = ?1", [account])?;
+    tx.execute("DELETE FROM mail_job WHERE account = ?1", [account])?;
+    prune_threads(&tx)?;
     tx.commit()
 }
 
@@ -402,15 +620,25 @@ pub fn folder_with_role(db: &Connection, account: &str, role: Role) -> Result<Op
         .optional()
 }
 
-/// Письмо целиком, если уже загружено.
+/// Письмо целиком, если уже загружено — это или его копия в другой папке (тот же Message-ID).
 pub fn body(db: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
-    db.query_row("SELECT raw FROM mail_body WHERE id = ?1", [id], |r| r.get(0)).optional()
+    if let Some(raw) = db.query_row("SELECT raw FROM mail_body WHERE id = ?1", [id], |r| r.get(0)).optional()? {
+        return Ok(Some(raw));
+    }
+    db.query_row(
+        "SELECT b.raw FROM mail_message m JOIN mail_message o ON o.message_id = m.message_id AND o.id <> m.id
+         JOIN mail_body b ON b.id = o.id WHERE m.id = ?1 AND m.message_id IS NOT NULL LIMIT 1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
-/// Сохранить письмо целиком; его текст добавляется в указатель поиска.
+/// Сохранить письмо целиком; его текст добавляется в указатель поиска, начало текста — в список.
 pub fn save_body(db: &mut Connection, id: i64, raw: &[u8], text: &str) -> Result<()> {
     let tx = db.transaction()?;
     tx.execute("INSERT OR REPLACE INTO mail_body (id, raw) VALUES (?1, ?2)", params![id, raw])?;
+    tx.execute("UPDATE mail_message SET snippet = ?2, body_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = ?1", params![id, snippet_of(text)])?;
     let head: Option<String> = tx
         .query_row(
             "SELECT subject || ' ' || from_name || ' ' || from_addr || ' ' || recipients || ' ' || recipient_addrs FROM mail_message WHERE id = ?1",
@@ -422,6 +650,24 @@ pub fn save_body(db: &mut Connection, id: i64, raw: &[u8], text: &str) -> Result
         tx.execute("INSERT OR REPLACE INTO mail_fts (rowid, terms) VALUES (?1, ?2)", params![id, index_text(&format!("{head} {text}"))])?;
     }
     tx.commit()
+}
+
+/// Начало текста для списка и свёрнутых писем цепочки: в одну строку, без цитат, строки «…пишет:» и подписи.
+fn snippet_of(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().map(str::trim) {
+        if line == "--" || out.chars().count() >= 200 {
+            break;
+        }
+        if line.is_empty() || line.starts_with('>') || line.ends_with("пишет:") || line.ends_with("wrote:") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&line.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    out.chars().take(200).collect()
 }
 
 /// Отметки письма на устройстве — после того как их поменяли на сервере.
@@ -437,6 +683,71 @@ pub fn forget_message(db: &mut Connection, id: i64) -> Result<()> {
     tx.execute("DELETE FROM mail_body WHERE id = ?1", [id])?;
     tx.execute("DELETE FROM mail_message WHERE id = ?1", [id])?;
     tx.commit()
+}
+
+/// Скрыть письмо, пока его удаление ждёт в очереди, или вернуть, если сервер отказал.
+pub fn hide(db: &Connection, id: i64, hidden: bool) -> Result<()> {
+    db.execute("UPDATE mail_message SET hidden = ?2 WHERE id = ?1", params![id, hidden])?;
+    Ok(())
+}
+
+/// Письмо для загрузки заранее: номер в базе, папка, номер на сервере, размер.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    pub id: i64,
+    pub folder: String,
+    pub uid: u32,
+    pub size: u32,
+}
+
+/// Какие письма ящика загрузить целиком заранее: новее `since` (без него — все), не больше `max_size`, новые
+/// первыми. Без «Спама», «Корзины» и «Вся почта» (у Gmail там копии) и без писем, чья копия уже загружена.
+pub fn wanted_bodies(db: &Connection, account: &str, since: Option<i64>, max_size: u32, limit: u32) -> Result<Vec<Wanted>> {
+    let mut st = db.prepare_cached(
+        "SELECT m.id, m.folder, m.uid, m.size FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
+         WHERE m.account = ?1 AND m.hidden = 0 AND f.selectable = 1 AND f.role NOT IN ('junk', 'trash', 'all')
+           AND m.date >= ?2 AND m.size <= ?3
+           AND NOT EXISTS (SELECT 1 FROM mail_body b WHERE b.id = m.id)
+           AND (m.message_id IS NULL OR NOT EXISTS (
+               SELECT 1 FROM mail_message o JOIN mail_body ob ON ob.id = o.id WHERE o.message_id = m.message_id))
+         ORDER BY m.date DESC, m.id DESC LIMIT ?4",
+    )?;
+    let rows = st.query_map(params![account, since.unwrap_or(i64::MIN), max_size, limit], |r| Ok(Wanted { id: r.get(0)?, folder: r.get(1)?, uid: r.get(2)?, size: r.get(3)? }))?;
+    rows.collect()
+}
+
+/// Письма целиком, которые больше не нужно хранить: старше `since`, не «важные» и открытые до `opened_before`.
+/// Заголовки и слова для поиска остаются — письмо находится и откроется, загрузившись снова.
+pub fn prune_bodies(db: &Connection, since: i64, opened_before: i64) -> Result<usize> {
+    db.execute(
+        "DELETE FROM mail_body WHERE id IN (
+            SELECT m.id FROM mail_message m WHERE m.date < ?1 AND m.flagged = 0 AND COALESCE(m.body_at, 0) < ?2)",
+        params![since, opened_before],
+    )
+}
+
+/// Сколько места занимает почта на устройстве.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    /// Писем (заголовков) в базе.
+    pub letters: u64,
+    /// Из них целиком.
+    pub bodies: u64,
+    /// Сколько байт занимают письма целиком.
+    pub body_bytes: u64,
+    /// Размер всей базы (с записями kit и указателем поиска).
+    pub db_bytes: u64,
+}
+
+pub fn usage(db: &Connection) -> Result<Usage> {
+    let (letters, bodies, body_bytes) = db.query_row(
+        "SELECT (SELECT COUNT(*) FROM mail_message), (SELECT COUNT(*) FROM mail_body), (SELECT COALESCE(SUM(length(raw)), 0) FROM mail_body)",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+    )?;
+    let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(Usage { letters: letters as u64, bodies: bodies as u64, body_bytes: body_bytes as u64, db_bytes: (pages * page) as u64 })
 }
 
 /// Подсказка адреса: имя и адрес.
@@ -550,5 +861,119 @@ mod tests {
         assert_eq!(db.query_row("SELECT COUNT(*) FROM mail_fts", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         forget_account(&mut db, "a").unwrap();
         assert!(accounts(&db).unwrap().is_empty());
+    }
+
+    fn letter(uid: u32, date: i64, subject: &str, id: &str, refs: &[&str]) -> Header {
+        Header {
+            uid,
+            date,
+            subject: subject.into(),
+            from_name: "Щукин".into(),
+            from_addr: "x@example.com".into(),
+            message_id: Some(id.into()),
+            in_reply_to: refs.last().map(|r| r.to_string()),
+            references: refs.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn subjects(page: &Page) -> Vec<(&str, u32)> {
+        page.rows.iter().map(|r| (r.subject.as_str(), r.count)).collect()
+    }
+
+    #[test]
+    fn threads_join_both_ways_and_merge() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Sent", Role::Sent)]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[letter(1, 100, "Отчёт", "m1", &[])]).unwrap();
+        save_messages(&mut db, "a", "Sent", &[letter(1, 200, "Re: Отчёт", "m2", &["m1"])]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[letter(2, 300, "Re: Отчёт", "m3", &["m1", "m2"])]).unwrap();
+        // Ответ пришёл раньше письма, на которое отвечает: цепочка соберётся, когда придёт и оно.
+        save_messages(&mut db, "a", "INBOX", &[letter(3, 500, "Re: План", "p2", &["p1"])]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[letter(4, 400, "План", "p1", &[])]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[letter(5, 50, "Другое", "o1", &[])]).unwrap();
+        let inbox = list(&db, &Place::Role(Role::Inbox), "", None, 10).unwrap();
+        assert_eq!(subjects(&inbox), [("Re: План", 2), ("Re: Отчёт", 3), ("Другое", 1)]);
+        // Письмо из «Отправленных» — в той же цепочке и там.
+        let sent = list(&db, &Place::Role(Role::Sent), "", None, 10).unwrap();
+        assert_eq!(subjects(&sent), [("Re: Отчёт", 3)]);
+        let t = thread(&db, inbox.rows[1].id).unwrap();
+        assert_eq!(t.iter().map(|i| (i.date, i.role.as_str())).collect::<Vec<_>>(), [(100, "inbox"), (200, "sent"), (300, "inbox")]);
+        // Две ветки, которые связал третье письмо, — одна цепочка.
+        save_messages(&mut db, "a", "INBOX", &[letter(6, 600, "Сводка", "s1", &["m3", "p2"])]).unwrap();
+        let inbox = list(&db, &Place::Role(Role::Inbox), "", None, 10).unwrap();
+        assert_eq!(subjects(&inbox), [("Сводка", 6), ("Другое", 1)]);
+        // Цепочки без писем на устройстве — забываются.
+        remove(&mut db, "a", "INBOX", &[5]).unwrap();
+        assert_eq!(prune_threads(&db).unwrap(), 1);
+    }
+
+    #[test]
+    fn threads_skip_bins_and_copies_and_page_by_latest() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Trash", Role::Trash), folder("All", Role::All)]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[letter(1, 100, "Отчёт", "m1", &[]), letter(2, 300, "Re: Отчёт", "m2", &["m1"])]).unwrap();
+        save_messages(&mut db, "a", "Trash", &[letter(1, 200, "Re: Отчёт", "m9", &["m1"])]).unwrap();
+        // Та же копия письма во «Вся почта» (как у Gmail).
+        save_messages(&mut db, "a", "All", &[letter(1, 100, "Отчёт", "m1", &[]), letter(2, 300, "Re: Отчёт", "m2", &["m1"])]).unwrap();
+        let inbox = list(&db, &Place::Role(Role::Inbox), "", None, 10).unwrap();
+        assert_eq!(subjects(&inbox), [("Re: Отчёт", 2)]);
+        let t = thread(&db, inbox.rows[0].id).unwrap();
+        assert_eq!(t.iter().map(|i| i.role.as_str()).collect::<Vec<_>>(), ["inbox", "inbox"]);
+        // Из «Корзины» — только письма «Корзины».
+        let trash = list(&db, &Place::Role(Role::Trash), "", None, 10).unwrap();
+        assert_eq!(subjects(&trash), [("Re: Отчёт", 1)]);
+        assert_eq!(thread(&db, trash.rows[0].id).unwrap().len(), 1);
+        // Поиск — по письмам, копия во «Вся почта» — одной строкой.
+        let found = list(&db, &Place::Role(Role::All), "отчёт", None, 10).unwrap();
+        assert_eq!(found.rows.len(), 2);
+        // Страницы — по последнему письму цепочки: цепочка не появляется на следующей странице ещё раз.
+        save_messages(&mut db, "a", "INBOX", &[letter(3, 250, "Другое", "o1", &[])]).unwrap();
+        let first = list(&db, &Place::Role(Role::Inbox), "", None, 1).unwrap();
+        assert_eq!(subjects(&first), [("Re: Отчёт", 2)]);
+        let last = first.rows.last().unwrap();
+        let next = list(&db, &Place::Role(Role::Inbox), "", Some((last.date, last.id)), 10).unwrap();
+        assert_eq!(subjects(&next), [("Другое", 1)]);
+    }
+
+    #[test]
+    fn thread_row_is_unread_while_any_letter_is() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox)]).unwrap();
+        let mut old = letter(1, 100, "Отчёт", "m1", &[]);
+        old.flags.flagged = true;
+        let mut new = letter(2, 200, "Re: Отчёт", "m2", &["m1"]);
+        new.flags.seen = true;
+        save_messages(&mut db, "a", "INBOX", &[old, new]).unwrap();
+        let row = &list(&db, &Place::Role(Role::Inbox), "", None, 10).unwrap().rows[0];
+        assert_eq!((row.flags.seen, row.flags.flagged), (false, true));
+    }
+
+    #[test]
+    fn snippets_skip_quotes_and_signatures() {
+        assert_eq!(snippet_of("Добрый день!\n\nОтчёт   во вложении.\n\n28.11.2026 21:06, Андрей пишет:\n> старое\n-- \nИван"), "Добрый день! Отчёт во вложении.");
+        assert_eq!(snippet_of(&"слово ".repeat(100)).chars().count(), 200);
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox)]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[header(1, 1, "Тема", "x")]).unwrap();
+        let id = list(&db, &Place::Role(Role::Inbox), "", None, 1).unwrap().rows[0].id;
+        save_body(&mut db, id, b"raw", "Привет! Как дела?").unwrap();
+        assert_eq!(list(&db, &Place::Role(Role::Inbox), "", None, 1).unwrap().rows[0].snippet, "Привет! Как дела?");
+    }
+
+    #[test]
+    fn letters_from_version_1_are_loaded_again() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        db.execute("DELETE FROM mail_meta", []).unwrap();
+        db.execute("INSERT INTO mail_folder (account, name, title, role, uidvalidity) VALUES ('a', 'INBOX', 'INBOX', 'inbox', 7)", []).unwrap();
+        db.execute("INSERT INTO mail_message (account, folder, uid) VALUES ('a', 'INBOX', 1)", []).unwrap();
+        migrate(&db).unwrap();
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM mail_message", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(uidvalidity(&db, "a", "INBOX").unwrap(), None);
+        // Дальше миграция ничего не стирает.
+        db.execute("INSERT INTO mail_message (account, folder, uid) VALUES ('a', 'INBOX', 1)", []).unwrap();
+        migrate(&db).unwrap();
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM mail_message", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 }

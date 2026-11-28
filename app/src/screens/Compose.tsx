@@ -92,9 +92,9 @@ export default function Compose({ draft, onClose, toast }: Props) {
   const run = (kind: 'send' | 'save') => {
     setBusy(kind);
     setError(null);
-    (kind === 'send' ? api.composeSend(d) : api.composeSave(d))
-      .then(() => {
-        toast(kind === 'send' ? 'Письмо отправлено' : 'Черновик сохранён');
+    (kind === 'send' ? api.composeSend(d) : api.composeSave(d).then(() => null))
+      .then((sent) => {
+        toast(!sent ? 'Черновик сохранён' : sent.queued ? 'Нет связи — письмо уйдёт, когда она появится' : 'Письмо отправлено');
         onClose();
       })
       .catch((e) => setError(message(e)))

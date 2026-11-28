@@ -17,6 +17,14 @@ function when(ts: number): string {
   return d.toLocaleDateString('ru-RU');
 }
 
+
+/** «3 письма», «1 действие». */
+const count = (n: number, one: string, few: string, many: string) => {
+  const d = n % 10;
+  const h = n % 100;
+  return `${n} ${d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many}`;
+};
+
 type Props = {
   id: FolderId;
   /** Пришли записи с другого устройства. */
@@ -90,6 +98,9 @@ export default function Folder({ id, synced, accounts, mail, mailRev, onConnect,
 
   const searching = q !== '';
   const progress = mail?.running ? mail.progress : null;
+  // Без связи письма и действия ждут в очереди — показать, сколько.
+  const w = mail?.waiting;
+  const waiting = w && (w.letters || w.actions) ? `ждут связи: ${[w.letters && count(w.letters, 'письмо', 'письма', 'писем'), w.actions && count(w.actions, 'действие', 'действия', 'действий')].filter(Boolean).join(' и ')}` : '';
   const checked = mail?.last ? `Проверено в ${new Date(mail.last * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}` : '';
   return (
     <div className="stack" data-synced={synced}>
@@ -123,7 +134,16 @@ export default function Folder({ id, synced, accounts, mail, mailRev, onConnect,
         </label>
         {accounts > 0 && (
           <p className="small muted mail-status" aria-live="polite">
-            <span>{mail?.running ? (progress ? `Загружаю письма: ${progress.folder} — ${progress.done} из ${progress.total}` : 'Проверяю почту…') : checked}</span>
+            <span>
+              {mail?.running
+                ? progress
+                  ? progress.bodies
+                    ? `Загружаю письма для чтения без сети — ${progress.done} из ${progress.total}`
+                    : `Загружаю письма: ${progress.folder} — ${progress.done} из ${progress.total}`
+                  : 'Проверяю почту…'
+                : checked}
+              {waiting && ` · ${waiting}`}
+            </span>
             {!mail?.running && (
               <button type="button" className="link-btn" onClick={() => api.mailSyncNow().catch((e) => toast(message(e)))}>
                 Проверить
@@ -136,6 +156,11 @@ export default function Folder({ id, synced, accounts, mail, mailRev, onConnect,
             {email}: {text}
           </p>
         ))}
+        {mail?.refused.map((text, i) => (
+          <p key={i} className="small warn-text">
+            {text}
+          </p>
+        ))}
       </div>
 
       {rows && rows.length > 0 ? (
@@ -146,8 +171,12 @@ export default function Folder({ id, synced, accounts, mail, mailRev, onConnect,
               <button key={r.id} type="button" className={`mail-row${r.flags.seen ? '' : ' unread'}`} onClick={() => onOpen(r, f.role)}>
                 <span className="mail-dot" aria-label={r.flags.seen ? undefined : 'не прочитано'} />
                 <span className="lines">
-                  <span className="title">{r.who || 'без адреса'}</span>
+                  <span className="title">
+                    {r.who || 'без адреса'}
+                    {r.count > 1 && <span className="mail-count" aria-label={`писем в цепочке: ${r.count}`}>{r.count}</span>}
+                  </span>
                   <span className="sub">{r.subject || '(без темы)'}</span>
+                  {r.snippet && <span className="sub mail-snippet">{r.snippet}</span>}
                 </span>
                 <span className="mail-meta">
                   <span>{when(r.date)}</span>

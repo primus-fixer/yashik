@@ -31,6 +31,24 @@ export type MessageRow = {
   subject: string;
   flags: { seen: boolean; flagged: boolean; answered: boolean };
   attachments: boolean;
+  /** Начало текста, если письмо уже загружено целиком. */
+  snippet: string;
+  /** Сколько писем в цепочке; у одиночного письма — 1. */
+  count: number;
+};
+
+/** Письмо цепочки: кто, когда, начало текста; целиком — letterOpen. */
+export type ThreadLetter = {
+  id: number;
+  account: string;
+  role: string;
+  date: number;
+  from: Person;
+  recipients: string;
+  subject: string;
+  flags: { seen: boolean; flagged: boolean; answered: boolean };
+  attachments: boolean;
+  snippet: string;
 };
 
 /** Страница писем; switched — запрос в другой раскладке, если нашлось только по нему. */
@@ -82,11 +100,20 @@ export type Draft = {
 /** Загрузка писем — приходит и событием «mail». */
 export type MailStatus = {
   running: boolean;
-  progress: { account: string; folder: string; done: number; total: number } | null;
+  /** bodies — загружаются письма целиком (для чтения без сети), а не заголовки. */
+  progress: { account: string; folder: string; done: number; total: number; bodies: boolean } | null;
   last: number | null;
   new: number;
   errors: [string, string][];
+  /** Ждёт связи: письма к отправке и другие действия. */
+  waiting: { letters: number; actions: number };
+  /** Что сервер не принял: письмо не отправилось, не удалилось… */
+  refused: string[];
 };
+
+/** Сколько писем хранить целиком на устройстве и сколько места занимает почта. */
+export type Keep = 'month' | 'half' | 'year' | 'all';
+export type Storage = { keep: Keep; letters: number; bodies: number; body_bytes: number; db_bytes: number };
 
 const call = async <T,>(cmd: string, args?: Record<string, unknown>) => (await import('@tauri-apps/api/core')).invoke<T>(cmd, args);
 
@@ -101,14 +128,19 @@ const real = {
   accounts: () => call<AccountView[]>('accounts'),
   accountAdd: (input: NewAccount) => call<{ account: AccountView; folders: number }>('account_add', { input }),
   accountRemove: (id: string) => call<void>('account_remove', { id }),
+  /** Имя в письмах и новый пароль приложения (пустой — не менять). */
+  accountUpdate: (change: { id: string; name: string; password: string }) => call<AccountView>('account_update', { change }),
   mailPage: (provider: Provider, page: 'password' | 'settings') => call<void>('mail_page', { provider, page }),
   // Письма.
   messages: (place: Place, query: string, before: [number, number] | null) => call<MessagePage>('messages', { place, query, before }),
   unread: () => call<Record<string, number>>('unread'),
   mailStatus: () => call<MailStatus>('mail_status'),
+  storageGet: () => call<Storage>('storage_get'),
+  storageSet: (keep: Keep) => call<void>('storage_set', { keep }),
   mailSyncNow: () => call<void>('mail_sync_now'),
   onMail: async (listener: (st: MailStatus) => void) => (await import('@tauri-apps/api/event')).listen<MailStatus>('mail', (ev) => listener(ev.payload)),
   // Письмо: открыть, ссылки, вложения, удалить, отметки.
+  threadOpen: (id: number) => call<ThreadLetter[]>('thread_open', { id }),
   letterOpen: (id: number, images: boolean) => call<LetterView>('letter_open', { id, images }),
   letterLink: (url: string) => call<void>('letter_link', { url }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
@@ -118,7 +150,8 @@ const real = {
   composeNew: () => call<Draft>('compose_new'),
   composeReply: (id: number, mode: 'reply' | 'all' | 'forward') => call<Draft>('compose_reply', { id, mode }),
   composeDraft: (id: number) => call<Draft>('compose_draft', { id }),
-  composeSend: (draft: Draft) => call<void>('compose_send', { draft }),
+  /** queued — связи нет, письмо уйдёт, когда она появится. */
+  composeSend: (draft: Draft) => call<{ queued: boolean }>('compose_send', { draft }),
   composeSave: (draft: Draft) => call<void>('compose_save', { draft }),
   contacts: (prefix: string) => call<Person[]>('contacts', { prefix }),
 };

@@ -80,6 +80,7 @@ fn clean(s: &str) -> String {
 
 /// Разобрать письмо целиком. `images` — показывать ли внешние картинки.
 pub fn parse(raw: &[u8], images: bool) -> Letter {
+    let raw = &*fix_headers(raw);
     let Some(m) = MessageParser::default().parse(raw) else {
         return Letter { text: String::from_utf8_lossy(raw).into_owned(), ..Default::default() };
     };
@@ -135,8 +136,59 @@ pub fn parse(raw: &[u8], images: bool) -> Letter {
     }
 }
 
+/// Заголовки старых писем без кодирования: тема и имена прямо байтами windows-1251 или KOI8-R. mail-parser
+/// читает их как UTF-8 и получает «�». Строки заголовка, которые не UTF-8, перекодируются: кодировкой из
+/// Content-Type, если она кириллическая, иначе — windows-1251 или KOI8-R, смотря где больше строчных букв
+/// (в этих кодировках строчные и прописные лежат в противоположных половинах верхней таблицы).
+pub fn fix_headers(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| p + 2)).unwrap_or(raw.len());
+    let head = &raw[..end];
+    if std::str::from_utf8(head).is_ok() {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let lines: Vec<&[u8]> = head.split_inclusive(|b| *b == b'\n').collect();
+    let bad: Vec<u8> = lines.iter().filter(|l| std::str::from_utf8(l).is_err()).flat_map(|l| l.iter().copied()).collect();
+    let declared = String::from_utf8_lossy(head).to_lowercase();
+    let declared = declared.split("charset=").nth(1).map(|c| c.trim_start_matches('"').split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')).next().unwrap_or("").to_string());
+    let encoding = match declared.as_deref() {
+        Some("koi8-r") => encoding_rs::KOI8_R,
+        Some("koi8-u") => encoding_rs::KOI8_U,
+        Some("windows-1251" | "cp1251") => encoding_rs::WINDOWS_1251,
+        Some("ibm866" | "cp866") => encoding_rs::IBM866,
+        Some("iso-8859-5") => encoding_rs::ISO_8859_5,
+        _ => {
+            let upper_half = bad.iter().filter(|b| **b >= 0xE0).count();
+            let lower_half = bad.iter().filter(|b| (0xC0..0xE0).contains(*b)).count();
+            if upper_half >= lower_half {
+                encoding_rs::WINDOWS_1251
+            } else {
+                encoding_rs::KOI8_R
+            }
+        }
+    };
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 4);
+    for line in lines {
+        if std::str::from_utf8(line).is_ok() {
+            out.extend_from_slice(line);
+        } else {
+            out.extend_from_slice(encoding.decode_without_bom_handling(line).0.as_bytes());
+        }
+    }
+    out.extend_from_slice(&raw[end..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Только текст письма — для поиска и начала текста в списке (без разбора HTML на показ, быстрее [`parse`]).
+pub fn text_of(raw: &[u8]) -> String {
+    match MessageParser::default().parse(&*fix_headers(raw)) {
+        Some(m) => m.body_text(0).map(|t| t.trim_end().to_string()).unwrap_or_default(),
+        None => String::from_utf8_lossy(raw).into_owned(),
+    }
+}
+
 /// Вложение по номеру: имя, тип и содержимое.
 pub fn attachment(raw: &[u8], index: usize) -> Option<(String, String, Vec<u8>)> {
+    let raw = &*fix_headers(raw);
     let m = MessageParser::default().parse(raw)?;
     let p = m.attachments().nth(index)?;
     let name = p.attachment_name().map(clean).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("вложение-{}", index + 1));
@@ -262,5 +314,33 @@ JVBERi0xLjQK\r\n\
         assert_eq!(l.subject, "Отчёт");
         assert_eq!(l.text, "Привет!");
         assert!(l.html.is_none() && !l.images_blocked && l.attachments.is_empty());
+    }
+
+    fn raw_with(subject: &[u8], from_name: &[u8], content_type: &str) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"From: ");
+        raw.extend_from_slice(from_name);
+        raw.extend_from_slice(b" <ivan@example.com>\r\nSubject: ");
+        raw.extend_from_slice(subject);
+        raw.extend_from_slice(format!("\r\nContent-Type: {content_type}\r\n\r\n").as_bytes());
+        raw.extend_from_slice(&encoding_rs::WINDOWS_1251.encode("Привет, это текст.").0);
+        raw
+    }
+
+    #[test]
+    fn old_letters_with_raw_8bit_headers() {
+        let cp = |s: &str| encoding_rs::WINDOWS_1251.encode(s).0.into_owned();
+        let koi = |s: &str| encoding_rs::KOI8_R.encode(s).0.into_owned();
+        // Кодировка объявлена в Content-Type.
+        let l = parse(&raw_with(&cp("Отчёт за квартал"), &cp("Иван Петров"), "text/plain; charset=windows-1251"), false);
+        assert_eq!((l.subject.as_str(), l.from.name.as_str(), l.text.as_str()), ("Отчёт за квартал", "Иван Петров", "Привет, это текст."));
+        // Не объявлена — угадывается по строчным буквам: KOI8-R и windows-1251.
+        let l = parse(&raw_with(&koi("Счёт на оплату"), &koi("Ольга"), "text/plain"), false);
+        assert_eq!((l.subject.as_str(), l.from.name.as_str()), ("Счёт на оплату", "Ольга"));
+        let l = parse(&raw_with(&cp("Встреча в пятницу"), b"Olga", "text/plain"), false);
+        assert_eq!(l.subject, "Встреча в пятницу");
+        // Письмо в UTF-8 не трогается.
+        let utf = raw_with("Привет".as_bytes(), "Юлия".as_bytes(), "text/plain; charset=utf-8");
+        assert!(matches!(fix_headers(&utf), std::borrow::Cow::Borrowed(_)));
     }
 }
