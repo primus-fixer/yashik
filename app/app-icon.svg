@@ -1,8 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <!-- Иконка «Ящика»: лоток для писем. -->
-  <rect width="1024" height="1024" rx="230" fill="#1F6F5C"/>
-  <g transform="translate(192 200) scale(26.667)" fill="none" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M22 12h-6l-2 3h-4l-2-3H2"/>
-    <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
-  </g>
+  <!-- «Ящик»: письмо опускается в почтовый ящик с замком. Общий стиль значков — в kit, docs/design.md («Значок приложения»). -->
+  <rect width="1024" height="1024" rx="224" fill="#15232D"/>
+  <rect x="362" y="196" width="300" height="320" rx="28" fill="#F2A25C"/>
+  <path d="M392 236 L512 330 L632 236" fill="none" stroke="#C26F24" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M276 470 H748 A56 56 0 0 1 804 526 V782 A64 64 0 0 1 740 846 H284 A64 64 0 0 1 220 782 V526 A56 56 0 0 1 276 470 Z" fill="#E7EEF1"/>
+  <path d="M276 470 H748 A56 56 0 0 1 804 526 V560 H220 V526 A56 56 0 0 1 276 470 Z" fill="#B4C2CA"/>
+  <rect x="332" y="500" width="360" height="34" rx="17" fill="#15232D"/>
+  <rect x="362" y="430" width="300" height="86" fill="#F2A25C"/>
+  <circle cx="512" cy="676" r="30" fill="#3F4F5A"/>
+  <rect x="498" y="690" width="28" height="70" rx="14" fill="#3F4F5A"/>
 </svg>
