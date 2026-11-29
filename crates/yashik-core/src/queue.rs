@@ -602,7 +602,7 @@ pub(crate) mod tests {
 
             // Письмо без связи ждёт; со связью — уходит, копия ложится в «Отправленные», у исходного — «отвечено».
             let d = Draft { account: id.clone(), to: "julia@example.com".into(), subject: "Отчёт".into(), body: "Привет".into(), answers: Some(notice), ..Default::default() };
-            let (built, copy) = compose::build_both(&account, &d, &[], mailsync::now()).unwrap();
+            let (built, copy) = compose::build_both(&account, &d, &[], mailsync::now(), &Default::default()).unwrap();
             let after = After { sent: Some("Sent".into()), drafts: Some("Sent".into()), answered: Some(Spot::of(&n)), ..Default::default() };
             queue_send(store.lock().unwrap().conn(), &id, "Отчёт", &built, &copy, after.clone()).unwrap();
             assert_eq!(waiting().letters, 1);
@@ -620,7 +620,7 @@ pub(crate) mod tests {
 
             // Сервер не принял письмо — оно не теряется: ложится в «Черновики» (здесь — «Отправленные»).
             let d = Draft { account: id.clone(), to: "nobody@example.com".into(), subject: "Не дошло".into(), body: "…".into(), ..Default::default() };
-            let (built, copy) = compose::build_both(&account, &d, &[], mailsync::now()).unwrap();
+            let (built, copy) = compose::build_both(&account, &d, &[], mailsync::now(), &Default::default()).unwrap();
             queue_send(store.lock().unwrap().conn(), &id, "Не дошло", &built, &copy, After { drafts: Some("Sent".into()), ..Default::default() }).unwrap();
             let ran = run(&store, &account, connect, refuse).await.unwrap();
             assert_eq!(ran.refused.len(), 1);

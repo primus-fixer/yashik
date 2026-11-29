@@ -325,6 +325,57 @@ select.chip {
   flex-basis: 100%;
 }
 
+/* Зашифровано и подписано — полосой под заголовком письма; неверная подпись и нерасшифрованное — тревожно. */
+
+.letter-seal {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--inset);
+  color: var(--ink);
+}
+
+.letter-seal > svg {
+  flex: none;
+  color: var(--own);
+}
+
+.letter-seal.warn > svg,
+.letter-seal.warn b {
+  color: var(--warn);
+}
+
+/* Настройки → «Шифрование»: ящик и его ключ, формы добавить ключ и сохранить закрытый, ключи собеседников. */
+
+.key-box {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+.key-form {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--inset);
+}
+
+.key-text {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 12px;
+}
+
+.folder-row.peer-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 56px;
+}
+
+/* «Зашифровать» в новом письме. */
+
+.compose-lock .row-label .small.warn-text {
+  color: var(--warn);
+}
+
 /* Папка письма в поиске «везде». */
 
 .mail-place {

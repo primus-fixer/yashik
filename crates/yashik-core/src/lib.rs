@@ -18,6 +18,7 @@ pub mod autoconfig;
 pub mod imap;
 /// Новое письмо, ответ, пересылка, черновик и отправка.
 pub mod compose;
+pub mod crypt;
 /// Открытое письмо: текст, безопасный HTML, вложения.
 pub mod later;
 pub mod letter;

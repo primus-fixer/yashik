@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, message, type AccountView, type Draft, type Later, type Person } from '../api';
-import { Header } from '../ui';
+import { api, message, type AccountView, type Draft, type KeysView, type Later, type Person } from '../api';
+import { Header, Icon } from '../ui';
 import When, { whenText } from './When';
 
 type Props = {
@@ -79,6 +79,9 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
   const [more, setMore] = useState(!!(draft.cc || draft.bcc));
   const [busy, setBusy] = useState<'send' | 'save' | 'later' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Шифрование: есть ли ключи у получателей; включали ли «Зашифровать» руками (тогда сами не трогаем).
+  const [keys, setKeys] = useState<KeysView | null>(null);
+  const touched = useRef(draft.encrypt === true);
   const body = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -91,7 +94,41 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const set = (patch: Partial<Draft>) => setD({ ...d, ...patch });
+  const set = (patch: Partial<Draft>) => setD((cur) => ({ ...cur, ...patch }));
+
+  // Ключи получателей — когда перестали печатать адреса. Все получатели просят шифровать (Autocrypt) —
+  // «Зашифровать» включается само, пока его не трогали.
+  useEffect(() => {
+    let live = true;
+    const t = window.setTimeout(() => {
+      api.composeKeys(d.account, d.to, d.cc, d.bcc).then(
+        (k) => {
+          if (!live) return;
+          setKeys(k);
+          if (!touched.current) set({ encrypt: k.own && k.mutual && k.missing.length === 0 });
+        },
+        () => undefined,
+      );
+    }, 300);
+    return () => {
+      live = false;
+      window.clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [d.account, d.to, d.cc, d.bcc]);
+  const recipients = [d.to, d.cc, d.bcc].some((x) => x.trim() !== '');
+  const canEncrypt = !!keys && keys.own && recipients && keys.missing.length === 0;
+  const lockHint = !keys
+    ? ''
+    : !keys.own
+      ? 'Чтобы шифровать, нужен ключ ящика: Настройки → Шифрование.'
+      : !recipients
+        ? 'Сначала впишите, кому письмо.'
+        : keys.missing.length > 0
+          ? `Нет ключа у ${keys.missing.join(', ')}: он появится, когда от них придёт письмо из программы с Autocrypt.`
+          : d.encrypt
+            ? 'Текст, тема и вложения зашифрованы: прочитают только получатели и вы.'
+            : 'У всех получателей есть ключи — письмо можно зашифровать.';
   const title = d.forward && !d.replaces ? 'Пересылка' : d.answers ? 'Ответ' : d.replaces ? 'Черновик' : 'Новое письмо';
 
   const run = (kind: 'send' | 'save') => {
@@ -181,6 +218,27 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
           <textarea ref={body} className="input compose-body" rows={14} value={d.body} disabled={locked} onChange={(e) => set({ body: e.target.value })} />
         </label>
         {d.forward && <p className="small muted">Вложения исходного письма уйдут вместе с этим.</p>}
+        {keys && (keys.own || d.encrypt) && (
+          <label className="cloud-check compose-lock">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Зашифровать"
+              checked={!!d.encrypt}
+              disabled={locked || (!d.encrypt && !canEncrypt)}
+              onChange={(e) => {
+                touched.current = true;
+                set({ encrypt: e.target.checked });
+              }}
+            />
+            <span className="row-label">
+              <span>
+                <Icon name="lock" size={16} /> Зашифровать
+              </span>
+              <span className={`small ${d.encrypt && !canEncrypt ? 'warn-text' : 'muted'}`}>{lockHint}</span>
+            </span>
+          </label>
+        )}
         {error && <p className="small warn-text">{error}</p>}
         <div className="key-actions">
           <button type="submit" className="btn primary small" disabled={locked}>

@@ -104,6 +104,7 @@ function Row({ r, onOpen, showPlace, plan, apart }: { r: MessageRow; onOpen: () 
       <span className="mail-meta">
         <span>{when(r.date)}</span>
         <span className="mail-icons">
+          {r.encrypted && <Icon name="lock" size={14} />}
           {r.flags.flagged && <Icon name="star" size={14} />}
           {r.attachments && <Icon name="clip" size={14} />}
         </span>

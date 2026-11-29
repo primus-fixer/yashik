@@ -250,7 +250,7 @@ mod tests {
             // Письмо на потом с этого устройства: копия — в «Черновики», отправка — в своё время.
             let after = After { sent: Some("Sent".into()), drafts: Some("Drafts".into()), ..Default::default() };
             let d = Draft { account: id.clone(), to: "julia@example.com".into(), subject: "На потом".into(), body: "Привет".into(), ..Default::default() };
-            let (built, copy) = compose::build_both(&account, &d, &[], now()).unwrap();
+            let (built, copy) = compose::build_both(&account, &d, &[], now(), &Default::default()).unwrap();
             send_later(&mut store.lock().unwrap(), &id, "На потом", &built, &copy, now() + 2, after.clone()).unwrap();
             assert_eq!(laters(&store.lock().unwrap()).len(), 1);
             assert_eq!(run().await.unwrap().done, 1, "только копия в «Черновики»");
@@ -266,7 +266,7 @@ mod tests {
 
             // Письмо на потом с другого устройства, которое не успело: отправляется из «Черновиков» без скрытой копии.
             let d = Draft { account: id.clone(), to: "julia@example.com".into(), bcc: "secret@example.com".into(), subject: "С другого".into(), body: "…".into(), ..Default::default() };
-            let (built, copy) = compose::build_both(&account, &d, &[], now()).unwrap();
+            let (built, copy) = compose::build_both(&account, &d, &[], now(), &Default::default()).unwrap();
             let mut s = connect().await.unwrap();
             remote::append(&mut s, &server, "Drafts", "(\\Seen \\Draft)", &copy).await.unwrap();
             remote::logout(s).await;

@@ -15,6 +15,7 @@ mod lan;
 mod archive;
 mod claude;
 mod background;
+mod keys;
 mod letters;
 mod mail;
 mod names;
@@ -299,6 +300,14 @@ pub fn run() {
             background::background_set,
             letters::letter_link,
             letters::letter_unsubscribe,
+            letters::compose_keys,
+            keys::crypt_status,
+            keys::crypt_generate,
+            keys::crypt_import,
+            keys::crypt_pick,
+            keys::crypt_export,
+            keys::crypt_delete,
+            keys::crypt_forget,
             letters::attachment_save,
             letters::letter_delete,
             letters::letter_flag,

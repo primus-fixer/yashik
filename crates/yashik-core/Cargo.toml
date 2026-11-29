@@ -41,6 +41,10 @@ encoding_rs = "0.8"
 # Архив ящика: ZIP с письмами .eml (по желанию — с паролем, AES-256) и опись с SHA-256.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
 sha2 = "0.10"
+# Шифрование писем OpenPGP (rPGP): ключи, PGP/MIME, Autocrypt. Случайные числа — той версии rand, что у rPGP.
+pgp = { version = "0.21", default-features = false }
+rand = "0.8"
+smallvec = "1"
 
 [dev-dependencies]
 # Проверка TLS: свой сертификат для сервера в тесте.
