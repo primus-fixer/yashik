@@ -147,9 +147,20 @@ fn armored(msg: &mail_parser::Message) -> Option<String> {
         })
 }
 
+/// Есть ли заголовок `Autocrypt-Setup-Message` — быстро, без разбора письма (его проверяют у каждого
+/// открытого письма).
+fn has_header(raw: &[u8]) -> bool {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").or_else(|| raw.windows(2).position(|w| w == b"\n\n")).unwrap_or(raw.len());
+    let name = HEADER.as_bytes();
+    raw[..end].split(|b| *b == b'\n').any(|line| line.len() > name.len() && line[..name.len()].eq_ignore_ascii_case(name) && line[name.len()] == b':')
+}
+
 /// Письмо — перенос ключа (заголовок `Autocrypt-Setup-Message: v1` и зашифрованный ключ внутри); иначе `None`.
 /// Другой версии заголовка — тоже `None`: такое письмо Autocrypt велит не трогать.
 pub fn info(raw: &[u8]) -> Option<Info> {
+    if !has_header(raw) {
+        return None;
+    }
     let msg = parsed(raw)?;
     if !msg.header_raw(HEADER)?.trim().eq_ignore_ascii_case("v1") {
         return None;
@@ -223,8 +234,12 @@ mod tests {
         assert!(key.starts_with(b"-----BEGIN PGP PRIVATE KEY BLOCK-----"), "{}", String::from_utf8_lossy(&key));
         let own = crypt::import("alice@autocrypt.example", &key, "", 1).unwrap();
         assert_eq!(own.fingerprint, EXAMPLE_FPR);
-        // Другая версия заголовка или письмо без ключа — не перенос ключа.
+        // Другая версия заголовка, письмо без заголовка или без ключа — не перенос ключа.
         let text = String::from_utf8_lossy(EXAMPLE);
+        assert!(has_header(EXAMPLE));
+        assert!(has_header(text.replace("Autocrypt-Setup-Message: v1", "autocrypt-setup-message: v1").as_bytes()));
+        assert!(info(text.replace("Autocrypt-Setup-Message: v1", "X-Note: v1").as_bytes()).is_none());
+        assert!(!has_header(b"Subject: hi\r\n\r\nAutocrypt-Setup-Message: v1 in the body\r\n"));
         assert!(info(text.replace("Autocrypt-Setup-Message: v1", "Autocrypt-Setup-Message: v2").as_bytes()).is_none());
         assert!(info(text.replace("application/autocrypt-setup", "text/html").as_bytes()).is_none());
     }
