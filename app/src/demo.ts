@@ -121,6 +121,13 @@ const SAMPLE: [string, string, string, number, boolean, boolean, string, number,
   ['drafts', 'Юлия Петрова', 'Список на субботу', 5, true, false, '', 1, null],
   ['junk', 'Lottery Winner', 'Вы выиграли миллион!', 70, false, false, '', 1, null],
 ];
+/** «Отменить» в демо: номер действия → строка SAMPLE и её прежняя папка. */
+const demoJobs = new Map<number, [number, string]>();
+let demoJobNo = 0;
+const demoJob = (i: number, role: string) => {
+  demoJobs.set(++demoJobNo, [i, role]);
+  return demoJobNo;
+};
 /** Важные письма демо (номера строк SAMPLE с 1) — их отмечают действия с несколькими письмами. */
 const flaggedIds = new Set<number>();
 const sample = (): MessageRow[] =>
@@ -454,17 +461,30 @@ export const demo: Api = {
     peers = peers.filter((p) => p.addr !== addr);
   },
   lettersAct: async (ids, _place, action) => {
+    const undo: number[] = [];
     for (const id of ids) {
       const i = id - 1;
       const row = SAMPLE[i];
       if (!row) continue;
       if (action === 'read' || action === 'unread') row[4] = action === 'read';
       else if (action === 'flag' || action === 'unflag') void (action === 'flag' ? flaggedIds.add(id) : flaggedIds.delete(id));
-      else if (action === 'delete' || action === 'move') row[0] = action === 'delete' ? 'trash' : 'archive';
-      else if (action === 'spam') row[0] = 'junk';
-      else if (action === 'notspam') row[0] = 'inbox';
+      else {
+        undo.push(demoJob(i, row[0]));
+        row[0] = action === 'delete' ? 'trash' : action === 'move' ? 'archive' : action === 'spam' ? 'junk' : 'inbox';
+      }
     }
-    return ids.length;
+    return { n: ids.length, undo };
+  },
+  lettersUndo: async (jobs) => {
+    let n = 0;
+    for (const j of jobs) {
+      const back = demoJobs.get(j);
+      if (!back || !SAMPLE[back[0]]) continue;
+      SAMPLE[back[0]][0] = back[1];
+      demoJobs.delete(j);
+      n++;
+    }
+    return n;
   },
   folderReadAll: async (place) => {
     let n = 0;
@@ -483,7 +503,13 @@ export const demo: Api = {
     return r.list.startsWith('Хабр') ? { kind: 'sent', to: 'unsubscribe@habr.example', queued: false } : { kind: 'done' };
   },
   attachmentSave: async () => 'Загрузки/отчёт.pdf',
-  letterDelete: async () => undefined,
+  letterDelete: async (id) => {
+    const row = SAMPLE[id - 1];
+    if (!row) return [];
+    const job = demoJob(id - 1, row[0]);
+    row[0] = 'trash';
+    return [job];
+  },
   attachmentOpen: async () => {
     throw 'В демо вложения не открываются — в приложении откроется программа компьютера.';
   },

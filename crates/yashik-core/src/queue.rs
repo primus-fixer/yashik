@@ -123,16 +123,41 @@ pub fn drop_send(db: &Connection, message_id: &str) -> rusqlite::Result<usize> {
     db.execute("DELETE FROM mail_job WHERE json_extract(job, '$.kind') = 'send' AND json_extract(job, '$.message_id') = ?1", [message_id])
 }
 
+/// Сколько секунд удаление и перенос ждут «Отменить»: на устройстве письмо пропадает сразу, на сервер действие
+/// уходит через это время. Подсказка с «Отменить» на экране короче — отмена не столкнётся с началом действия.
+pub const UNDO_SECS: i64 = 7;
+
 /// Удалить письмо: в «Корзину», а из «Корзины» (или если её нет) — насовсем. На устройстве оно скрыто сразу.
 pub fn delete(db: &Connection, s: &Stored) -> rusqlite::Result<()> {
+    delete_at(db, s, 0).map(|_| ())
+}
+
+/// То же, но на сервер — не раньше `not_before` (пока можно отменить, см. [`undo`]). Возвращает номер действия.
+pub fn delete_at(db: &Connection, s: &Stored, not_before: i64) -> rusqlite::Result<i64> {
     let trash = maildb::folder_with_role(db, &s.account, Role::Trash)?;
     let job = match trash.filter(|t| s.role != Role::Trash && *t != s.folder) {
         Some(to) => Job::Move { folder: s.folder.clone(), uid: s.uid, to, create: false, trash: true },
         None => Job::Expunge { folder: s.folder.clone(), uid: s.uid },
     };
     maildb::hide(db, s.id, true)?;
-    push(db, &s.account, &job, None, None, Some(s.id))?;
-    Ok(())
+    push_at(db, &s.account, &job, None, None, Some(s.id), not_before)
+}
+
+/// Отменить действия, которые ещё не начались (их срок не наступил): снять их из очереди и вернуть письма в
+/// список. Начатые и сделанные не трогаются. Возвращает, сколько отменено.
+pub fn undo(db: &Connection, jobs: &[i64]) -> rusqlite::Result<usize> {
+    let now = crate::mailsync::now();
+    let mut n = 0;
+    for id in jobs {
+        let message: Option<Option<i64>> = db.query_row("SELECT message FROM mail_job WHERE id = ?1 AND not_before > ?2", params![id, now], |r| r.get(0)).optional()?;
+        let Some(message) = message else { continue };
+        db.execute("DELETE FROM mail_job WHERE id = ?1", [id])?;
+        if let Some(m) = message {
+            maildb::hide(db, m, false)?;
+        }
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Отметка письма: `\Seen`, `\Flagged` или `\Answered`. На устройстве — сразу, на сервер — очередью.
@@ -187,12 +212,18 @@ pub fn flag_many(db: &Connection, letters: &[Stored], flag: &str, on: bool) -> r
 
 /// Перенести письмо в другую папку ящика: из своей оно пропадает сразу, в новой появится после загрузки.
 pub fn move_to(db: &Connection, s: &Stored, to: &str) -> rusqlite::Result<()> {
+    move_to_at(db, s, to, 0).map(|_| ())
+}
+
+/// То же, но на сервер — не раньше `not_before` (пока можно отменить). Возвращает номер действия; письмо уже
+/// в этой папке — ничего не делается.
+pub fn move_to_at(db: &Connection, s: &Stored, to: &str, not_before: i64) -> rusqlite::Result<Option<i64>> {
     if s.folder == to {
-        return Ok(());
+        return Ok(None);
     }
     maildb::hide(db, s.id, true)?;
-    push(db, &s.account, &Job::Move { folder: s.folder.clone(), uid: s.uid, to: to.to_string(), create: false, trash: false }, None, None, Some(s.id))?;
-    Ok(())
+    let job = Job::Move { folder: s.folder.clone(), uid: s.uid, to: to.to_string(), create: false, trash: false };
+    push_at(db, &s.account, &job, None, None, Some(s.id), not_before).map(Some)
 }
 
 /// Черновик — в «Черновики»; черновик, который он заменил, стирается (на устройстве сразу скрыт).
@@ -247,8 +278,9 @@ pub struct Waiting {
 
 pub fn waiting(db: &Connection) -> rusqlite::Result<Waiting> {
     db.query_row(
-        "SELECT COALESCE(SUM(json_extract(job, '$.kind') = 'send'), 0), COALESCE(SUM(json_extract(job, '$.kind') <> 'send'), 0) FROM mail_job",
-        [],
+        // Действия, которые ещё можно отменить (срок не наступил), не ждут связи — их не считаем.
+        "SELECT COALESCE(SUM(json_extract(job, '$.kind') = 'send'), 0), COALESCE(SUM(json_extract(job, '$.kind') <> 'send' AND not_before <= ?1), 0) FROM mail_job",
+        [crate::mailsync::now()],
         |r| Ok(Waiting { letters: r.get(0)?, actions: r.get(1)? }),
     )
 }
@@ -684,6 +716,47 @@ pub(crate) mod tests {
             remote::logout(s).await;
             assert_eq!(waiting(), Waiting::default());
         });
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn undo_takes_back_only_what_has_not_started() {
+        let Some(p) = pymap() else { return };
+        let (dir, store) = store();
+        let server = Server::new("127.0.0.1", p.port);
+        let account = demo("demopass", server.clone());
+        rt().block_on(async {
+            let tcp = TcpStream::connect(("127.0.0.1", p.port)).await.unwrap();
+            let mut s = crate::imap::login(async_imap::Client::new(tcp), &account, &server).await.unwrap();
+            mailsync::sync_session(&mut s, &store, &account, &Options { since: None, max_size: mailsync::MAX_SIZE }, &|_| ()).await.unwrap();
+            remote::logout(s).await;
+        });
+        let st = store.lock().unwrap();
+        let db = st.conn();
+        let inbox = || maildb::list(db, &Place::Role(Role::Inbox), "", None, 50).unwrap().rows;
+        let rows = inbox();
+        let (a, b) = (maildb::stored(db, rows[0].id).unwrap().unwrap(), maildb::stored(db, rows[1].id).unwrap().unwrap());
+        let later = mailsync::now() + UNDO_SECS;
+
+        // Удалили и перенесли: из списка пропали сразу, действия ждут своего срока и связи не требуют.
+        let del = delete_at(db, &a, later).unwrap();
+        let mov = move_to_at(db, &b, "Sent", later).unwrap().unwrap();
+        assert!(move_to_at(db, &b, &b.folder, later).unwrap().is_none(), "в ту же папку — ничего");
+        assert!(!inbox().iter().any(|r| r.id == a.id || r.id == b.id));
+        assert_eq!(waiting(db).unwrap(), Waiting::default(), "пока можно отменить — не «ждёт связи»");
+
+        // «Отменить»: оба письма вернулись, действий нет.
+        assert_eq!(undo(db, &[del, mov]).unwrap(), 2);
+        assert!(inbox().iter().any(|r| r.id == a.id) && inbox().iter().any(|r| r.id == b.id));
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM mail_job", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        // Срок наступил (действие могло начаться) — уже не отменить; повторная отмена — ноль.
+        let now = delete_at(db, &a, 0).unwrap();
+        assert_eq!(undo(db, &[now, del]).unwrap(), 0);
+        assert!(!inbox().iter().any(|r| r.id == a.id));
+        assert_eq!(waiting(db).unwrap().actions, 1);
+        drop(st);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
