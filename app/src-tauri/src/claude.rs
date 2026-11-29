@@ -19,12 +19,12 @@ use kit_core::link::{self, Connector};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager, State};
 use yashik_core::account::{self, Account};
 use yashik_core::compose::{self, Draft};
 use yashik_core::imap::Role;
-use yashik_core::{letter, maildb, mcp, queue, remote};
+use yashik_core::{journal, letter, maildb, mcp, queue, remote, templates};
 
 const META_ON: &str = "claude.on";
 const META_WRITE: &str = "claude.write";
@@ -37,24 +37,16 @@ pub const CONNECTOR: Connector = Connector { server: mcp::SERVER, extension: mcp
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Обращение Claude — для «Что делал Claude».
-#[derive(Clone, Serialize)]
-pub struct Action {
-    at: i64,
-    tool: String,
-    text: String,
-}
-
-static ACTIONS: Mutex<Vec<Action>> = Mutex::new(Vec::new());
-
+/// Обращение Claude — в журнал «Что делал Claude» (он хранится на этом компьютере) и на экран настроек.
 fn note(app: &AppHandle, tool: &str, text: String) {
-    let a = Action { at: yashik_core::mailsync::now(), tool: tool.to_string(), text };
-    if let Ok(mut list) = ACTIONS.lock() {
-        list.push(a.clone());
-        let extra = list.len().saturating_sub(50);
-        list.drain(..extra);
+    let state = app.state::<AppState>();
+    let entry = match state.store() {
+        Ok(st) => journal::add(st.conn(), yashik_core::mailsync::now(), tool, &text).ok(),
+        Err(_) => None,
+    };
+    if let Some(e) = entry {
+        let _ = app.emit("claude", e);
     }
-    let _ = app.emit("claude", a);
 }
 
 fn flag(state: &AppState, key: &str) -> bool {
@@ -156,7 +148,8 @@ fn draft(app: &AppHandle, state: &AppState, accounts: &[Account], visible: &[Str
             }
             let a = accounts.iter().find(|a| account::id_of(&a.email) == s.account).ok_or("Ящик этого письма отключён")?;
             let mut d = compose::reply(&letter::parse(&raw, false), a, s.id, false);
-            d.body = format!("{body}{}", d.body);
+            let sig = templates::signature(&*state.store()?, &d.account);
+            d.body = format!("{body}{}", templates::with_signature(&d.body, &sig));
             d
         }
         None => {
@@ -166,7 +159,8 @@ fn draft(app: &AppHandle, state: &AppState, accounts: &[Account], visible: &[Str
                 Some(_) => return Err("Этот ящик Claude не видит".into()),
                 None => visible.first().cloned().ok_or("Claude не видит ни одного ящика")?,
             };
-            Draft { account: id, ..Default::default() }
+            let sig = templates::signature(&*state.store()?, &id);
+            Draft { body: format!("{body}{}", templates::block(&sig)), account: id, ..Default::default() }
         }
     };
     if let Some(to) = args.get("to").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
@@ -226,14 +220,14 @@ pub struct ClaudeStatus {
     /// Ящики и видит ли их Claude.
     boxes: Vec<BoxView>,
     /// Последние обращения Claude, новые сверху.
-    actions: Vec<Action>,
+    actions: Vec<journal::Entry>,
 }
 
 fn status(state: &AppState) -> Res<ClaudeStatus> {
     let accounts: Vec<Account> = state.store()?.list(account::KIND).map_err(err)?;
     let ids: Vec<String> = accounts.iter().map(|a| account::id_of(&a.email)).collect();
     let visible = mcp::visible(&ids, &allowed(state));
-    let actions = ACTIONS.lock().map_err(err)?.iter().rev().cloned().collect();
+    let actions = journal::recent(state.store()?.conn(), None, 30).map_err(err)?;
     Ok(ClaudeStatus {
         desktop: cfg!(desktop),
         on: flag(state, META_ON),
@@ -246,6 +240,18 @@ fn status(state: &AppState) -> Res<ClaudeStatus> {
 #[tauri::command]
 pub fn claude_status(state: State<'_, AppState>) -> Res<ClaudeStatus> {
     status(&state)
+}
+
+/// Журнал обращений дальше — раньше записи `before`.
+#[tauri::command]
+pub fn claude_log(state: State<'_, AppState>, before: i64) -> Res<Vec<journal::Entry>> {
+    journal::recent(state.store()?.conn(), Some(before), 50).map_err(err)
+}
+
+/// Очистить журнал обращений.
+#[tauri::command]
+pub fn claude_log_clear(state: State<'_, AppState>) -> Res<()> {
+    journal::clear(state.store()?.conn()).map_err(err)
 }
 
 /// Включить подключение, разрешить черновики, выбрать ящики, которые видит Claude.

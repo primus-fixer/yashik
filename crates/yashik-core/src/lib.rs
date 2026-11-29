@@ -21,6 +21,7 @@ pub mod compose;
 pub mod crypt;
 /// Открытое письмо: текст, безопасный HTML, вложения.
 pub mod later;
+pub mod journal;
 pub mod letter;
 pub mod lists;
 /// Письма в базе: папки, заголовки, указатель поиска.
@@ -33,6 +34,7 @@ pub mod queue;
 pub mod remote;
 /// Поиск по почте: словоформы, транслит, раскладка.
 pub mod search;
+pub mod templates;
 
 /// Как «Ящик» называется в сообщениях.
 pub const NAMES: kit_core::AppNames = kit_core::AppNames { id: "yashik", name: "Ящик", name_acc: "Ящик", name_gen: "Ящика", feminine: false };
@@ -91,6 +93,7 @@ pub fn open(path: &Path, key: &[u8; 32], device: &str) -> Result<Store, String> 
         kit_core::db::Open::Db(e) => format!("база не открылась: {e}"),
     })?;
     maildb::migrate(store.conn()).map_err(|e| format!("таблицы писем: {e}"))?;
+    journal::migrate(store.conn()).map_err(|e| format!("журнал Claude: {e}"))?;
     Ok(store)
 }
 

@@ -279,7 +279,9 @@ pub fn letter_flag(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, f
 pub fn compose_new(state: State<'_, AppState>) -> Res<Draft> {
     let st = state.store()?;
     let first = st.list::<Account>(account::KIND).map_err(err)?.into_iter().next().ok_or("Сначала подключите ящик: Настройки → Ящики")?;
-    Ok(Draft { account: account::id_of(&first.email), ..Default::default() })
+    let id = account::id_of(&first.email);
+    let body = yashik_core::templates::with_signature("", &yashik_core::templates::signature(&st, &id));
+    Ok(Draft { account: id, body, ..Default::default() })
 }
 
 /// Ответ, ответ всем или пересылка письма: `mode` — reply, all, forward.
@@ -292,8 +294,11 @@ pub async fn compose_reply(state: State<'_, AppState>, id: i64, mode: String) ->
         "all" => compose::reply(&l, &account, id, true),
         _ => compose::reply(&l, &account, id, false),
     };
+    // Подпись — после текста, перед цитатой.
+    let sig = yashik_core::templates::signature(&*state.store()?, &draft.account);
+    let body = yashik_core::templates::with_signature(&draft.body, &sig);
     // На зашифрованное письмо — и ответ зашифрованный (если ключи у всех есть: это проверит экран письма).
-    Ok(Draft { encrypt: o.seal.encrypted && o.seal.error.is_none(), ..draft })
+    Ok(Draft { encrypt: o.seal.encrypted && o.seal.error.is_none(), body, ..draft })
 }
 
 /// Продолжить черновик из папки «Черновики».

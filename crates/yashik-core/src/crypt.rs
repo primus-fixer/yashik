@@ -702,6 +702,25 @@ mod tests {
         assert_eq!(open(&plain.raw, &[bob], &|_| None).seal, Seal::default());
     }
 
+    /// Оформленное зашифрованное письмо: HTML и текст — внутри, тема — тоже.
+    #[test]
+    fn encrypted_formatted_letter() {
+        let (_, alice) = key("alice@example.com");
+        let a = account("alice@example.com");
+        let d = Draft { to: "alice@example.com".into(), subject: "Оформление".into(), html: Some("<div>Очень <b>важно</b></div>".into()), ..Default::default() };
+        let crypt = Crypt { autocrypt: None, lock: Some(Lock { to: vec![], hidden: vec![], signer: alice.clone() }) };
+        for files in [vec![], vec![("a.txt".to_string(), "text/plain".to_string(), b"x".to_vec())]] {
+            let sent = compose::build(&a, &d, &files, true, 0, &crypt).unwrap();
+            assert!(!String::from_utf8_lossy(&sent.raw).contains("важно"));
+            let opened = open(&sent.raw, std::slice::from_ref(&alice), &|_| None);
+            let l = crate::letter::parse(&opened.raw, false);
+            assert_eq!(l.subject, "Оформление");
+            assert!(l.html.as_deref().is_some_and(|h| h.contains("<b>важно</b>")), "{:?}", l.html);
+            assert_eq!(l.text, "Очень важно");
+            assert_eq!(l.attachments.len(), files.len());
+        }
+    }
+
     /// GnuPG — самая распространённая программа OpenPGP: письма должны читаться в обе стороны.
     #[test]
     fn works_with_gnupg() {
