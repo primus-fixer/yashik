@@ -20,6 +20,7 @@ pub mod imap;
 /// Новое письмо, ответ, пересылка, черновик и отправка.
 pub mod compose;
 pub mod crypt;
+pub mod files;
 /// Открытое письмо: текст, безопасный HTML, вложения.
 pub mod later;
 pub mod journal;
@@ -95,6 +96,7 @@ pub fn open(path: &Path, key: &[u8; 32], device: &str) -> Result<Store, String> 
     })?;
     maildb::migrate(store.conn()).map_err(|e| format!("таблицы писем: {e}"))?;
     journal::migrate(store.conn()).map_err(|e| format!("журнал Claude: {e}"))?;
+    files::migrate(store.conn()).map_err(|e| format!("вложения нового письма: {e}"))?;
     Ok(store)
 }
 

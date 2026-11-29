@@ -48,6 +48,9 @@ pub struct Draft {
     /// нужен — текст получается из HTML).
     #[serde(default)]
     pub html: Option<String>,
+    /// Вложения: файлы в базе (`files.rs`) — добавленные, а у пересылки и черновика — их собственные.
+    #[serde(default)]
+    pub files: Vec<crate::files::FileRef>,
 }
 
 /// HTML нового письма — только оформление текста: абзацы, выделение, списки, цитаты, ссылки. Остальное

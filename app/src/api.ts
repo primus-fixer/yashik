@@ -158,7 +158,12 @@ export type Draft = {
   encrypt?: boolean;
   /** Оформленный текст (HTML редактора); null — простой текст. */
   html?: string | null;
+  /** Вложения: файлы, которые лежат в базе до отправки (у пересылки и черновика — их собственные). */
+  files?: FileRef[];
 };
+
+/** Вложение нового письма. */
+export type FileRef = { id: string; name: string; mime: string; size: number };
 
 /** Подпись письма: верна (ключом с этим отпечатком), проверить нечем, не сходится. */
 export type SignatureCheck = { kind: 'valid'; fingerprint: string } | { kind: 'unknown' } | { kind: 'bad' };
@@ -276,6 +281,15 @@ const real = {
   /** queued — связи нет, письмо уйдёт, когда она появится. */
   composeSend: (draft: Draft) => call<{ queued: boolean }>('compose_send', { draft }),
   composeSave: (draft: Draft) => call<void>('compose_save', { draft }),
+  /** Вложить файл: содержимое уходит телом запроса, имя и тип — заголовками. */
+  composeAttach: async (file: File) => {
+    const data = new Uint8Array(await file.arrayBuffer());
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<FileRef>('compose_attach', data, { headers: { 'x-name': encodeURIComponent(file.name), 'x-mime': file.type } });
+  },
+  /** Вложить файлы с диска — их перетащили в окно (на компьютере). */
+  composeAttachPaths: (paths: string[]) => call<FileRef[]>('compose_attach_paths', { paths }),
+  composeDetach: (id: string) => call<void>('compose_detach', { id }),
   contacts: (prefix: string) => call<Person[]>('contacts', { prefix }),
   // Шифрование: ключи получателей письма, свои ключи ящиков, ключи собеседников.
   composeKeys: (account: string, to: string, cc: string, bcc: string) => call<KeysView>('compose_keys', { account, to, cc, bcc }),

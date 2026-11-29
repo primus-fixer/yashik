@@ -190,6 +190,10 @@ pub fn run() {
             let me = load_identity(&dir)?;
             let key = load_key(&dir, &db)?;
             let store = Arc::new(Mutex::new(yashik_core::open(&db, &key, &me.id)?));
+            // Вложения новых писем прошлого запуска больше не нужны: письма ушли, ждут в очереди или в «Черновиках».
+            if let Ok(st) = store.lock() {
+                let _ = yashik_core::files::clear(st.conn());
+            }
             let handle = app.handle().clone();
             let hooks = guard::Hooks {
                 // Пока приложение заблокировано, по прежнему коду связи не подключиться.
@@ -304,6 +308,9 @@ pub fn run() {
             letters::letter_unsubscribe,
             letters::compose_keys,
             letters::letters_act,
+            letters::compose_attach,
+            letters::compose_attach_paths,
+            letters::compose_detach,
             letters::letters_undo,
             letters::attachment_open,
             letters::letter_save,

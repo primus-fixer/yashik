@@ -9,6 +9,8 @@ type Props = {
   disabled: boolean;
   /** Поставить курсор в начало (ответ: писать над цитатой). */
   focusStart?: boolean;
+  /** Вставили файлы (снимок экрана, картинку) — они становятся вложениями. */
+  onFiles?: (files: File[]) => void;
 };
 
 /** Кнопки оформления: выделение, списки, цитата, ссылка, «без оформления». */
@@ -22,7 +24,7 @@ const TOOLS: { cmd: string; icon: string; label: string; value?: string }[] = [
 ];
 
 /** Текст письма с оформлением. Вставленное из Word или сайта чистится: только оформление текста. */
-export default function Editor({ html, onChange, disabled, focusStart }: Props) {
+export default function Editor({ html, onChange, disabled, focusStart, onFiles }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const range = useRef<Range | null>(null);
   const [linking, setLinking] = useState(false);
@@ -129,6 +131,12 @@ export default function Editor({ html, onChange, disabled, focusStart }: Props) 
         aria-label="Текст"
         onInput={changed}
         onPaste={(e) => {
+          const files = [...e.clipboardData.files];
+          if (files.length && onFiles) {
+            e.preventDefault();
+            onFiles(files);
+            return;
+          }
           const pasted = e.clipboardData.getData('text/html');
           if (!pasted) return;
           e.preventDefault();
