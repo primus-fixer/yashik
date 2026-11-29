@@ -719,6 +719,53 @@ pub struct BoxFolder {
     pub unread: u32,
 }
 
+/// Условие «письмо в этом месте» для запросов: общая папка всех ящиков, папка ящика или номера писем.
+fn place_sql(place: &Place) -> (String, Vec<rusqlite::types::Value>) {
+    match place {
+        Place::Role(role) => ("f.role = ?".into(), vec![role_code(*role).to_string().into()]),
+        Place::Folder { account, name } => ("m.account = ? AND m.folder = ?".into(), vec![account.clone().into(), name.clone().into()]),
+        Place::Ids(ids) => (format!("m.id IN ({})", vec!["?"; ids.len().max(1)].join(", ")), if ids.is_empty() { vec![rusqlite::types::Value::Null] } else { ids.iter().map(|i| (*i).into()).collect() }),
+    }
+}
+
+/// Письма строки списка: в списке папки строка — вся цепочка (в этом же месте), действие с ней — со всеми
+/// её письмами.
+pub fn row_ids(db: &Connection, place: &Place, id: i64) -> Result<Vec<i64>> {
+    let (cond, mut args) = place_sql(place);
+    args.push(id.into());
+    args.push(id.into());
+    let sql = format!(
+        "SELECT m.id FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
+         WHERE m.hidden = 0 AND (({cond}) AND COALESCE(m.thread, m.id) = (SELECT COALESCE(thread, id) FROM mail_message WHERE id = ?) OR m.id = ?)"
+    );
+    let mut st = db.prepare(&sql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Непрочитанные письма места — «Отметить все прочитанными». `lists` — как у списка: только рассылки,
+/// без них или все.
+pub fn unread_ids(db: &Connection, place: &Place, lists: Option<bool>) -> Result<Vec<i64>> {
+    let (cond, args) = place_sql(place);
+    let lists = match lists {
+        Some(true) => " AND m.list_id IS NOT NULL",
+        Some(false) => " AND m.list_id IS NULL",
+        None => "",
+    };
+    let sql = format!("SELECT m.id FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.hidden = 0 AND m.seen = 0 AND {cond}{lists}");
+    let mut st = db.prepare(&sql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Папки ящика, в которые можно перенести письмо: все, кроме «Черновиков».
+pub fn move_targets(db: &Connection, account: &str) -> Result<Vec<(String, String, String)>> {
+    // «Помеченные» Gmail — не папка, а звёздочка: её ставит «Важное». «Вся почта» Gmail остаётся — перенос туда и есть архив.
+    let mut st = db.prepare("SELECT name, title, role FROM mail_folder WHERE account = ?1 AND selectable = 1 AND role NOT IN ('drafts', 'flagged') ORDER BY role = 'other', title COLLATE NOCASE")?;
+    let rows = st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    rows.collect()
+}
+
 /// Свои папки ящиков — всё, кроме общих («Входящие», «Отправленные», «Черновики», «Спам», «Корзина»).
 pub fn box_folders(db: &Connection) -> Result<Vec<BoxFolder>> {
     let mut st = db.prepare(
@@ -1292,6 +1339,26 @@ mod tests {
         let (list, total) = fresh_inbox(&db, 150, 10, true).unwrap();
         assert_eq!((list.iter().map(|f| (f.who.as_str(), f.subject.as_str())).collect::<Vec<_>>(), total), (vec![("Андрей", "новое")], 1));
         assert_eq!(fresh_inbox(&db, 0, 1, true).unwrap().1, 2);
+    }
+
+    #[test]
+    fn rows_and_bulk_helpers() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Sent", Role::Sent), folder("Drafts", Role::Drafts), folder("Work", Role::Other)]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[letter(1, 100, "Вопрос", "q1", &[]), letter(2, 300, "Re: Вопрос", "q3", &["q1", "q2"]), letter(3, 50, "Другое", "x", &[])]).unwrap();
+        save_messages(&mut db, "a", "Sent", &[letter(1, 200, "Re: Вопрос", "q2", &["q1"])]).unwrap();
+        let inbox = Place::Role(Role::Inbox);
+        let top = list(&db, &inbox, "", None, 10).unwrap().rows;
+        assert_eq!(top[0].count, 3, "цепочка — со своим ответом из «Отправленных»");
+        // Действие со строкой «Входящих» — с письмами цепочки во «Входящих», не в «Отправленных».
+        let mut ids = row_ids(&db, &inbox, top[0].id).unwrap();
+        ids.sort_unstable();
+        let inbox_ids: Vec<i64> = list_filtered(&db, &inbox, "", &Filter { everywhere: false, ..Default::default() }, None, 10).unwrap().rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&top[0].id) && inbox_ids.contains(&top[0].id));
+        assert_eq!(row_ids(&db, &inbox, top[1].id).unwrap(), [top[1].id]);
+        assert_eq!(unread_ids(&db, &inbox, None).unwrap().len(), 3);
+        assert_eq!(move_targets(&db, "a").unwrap().iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(), ["INBOX", "Sent", "Work"]);
     }
 
     #[test]

@@ -494,7 +494,7 @@ pub enum Where {
     Folder { account: String, name: String },
 }
 
-fn place_of(w: Where) -> Res<maildb::Place> {
+pub(crate) fn place_of(w: Where) -> Res<maildb::Place> {
     Ok(match w {
         Where::Role { role } => maildb::Place::Role(maildb::role_from_code(&role).ok_or("неизвестная папка")?),
         Where::Folder { account, name } => maildb::Place::Folder { account, name },

@@ -109,6 +109,8 @@ export type LetterView = {
   id: number;
   account: string;
   role: string;
+  /** Папка на сервере. */
+  folder?: string;
   flags: { seen: boolean; flagged: boolean; answered: boolean };
   subject: string;
   from: Person;
@@ -128,6 +130,11 @@ export type LetterView = {
   list: { name: string; way: 'one_click' | 'mail' | 'web' | null; to: string | null; unsubscribed: number | null } | null;
   seal: Seal;
 };
+
+/** Действия с письмами списка и письма. */
+export type LetterAction = 'read' | 'unread' | 'flag' | 'unflag' | 'delete' | 'spam' | 'notspam' | 'move';
+/** Папка ящика, куда можно перенести письмо. */
+export type MoveTarget = { name: string; title: string; role: string };
 
 /** Итог отписки: рассылка приняла запрос; ушло письмо (queued — уйдёт, когда появится связь); открыта её страница. */
 export type Unsubscribed = { kind: 'done' } | { kind: 'sent'; to: string; queued: boolean } | { kind: 'web' };
@@ -246,6 +253,10 @@ const real = {
   backgroundSet: (change: { notify?: boolean; tray?: boolean; autostart?: boolean }) => call<Background>('background_set', change),
   letterLink: (url: string) => call<void>('letter_link', { url }),
   letterUnsubscribe: (id: number) => call<Unsubscribed>('letter_unsubscribe', { id }),
+  /** Действие с письмами: в списке папки (place) строка — вся цепочка в этом месте. Возвращает, сколько писем затронуто. */
+  lettersAct: (ids: number[], place: Place | null, action: LetterAction, folder?: string) => call<number>('letters_act', { ids, place, action, folder: folder ?? null }),
+  folderReadAll: (place: Place, lists: boolean | null) => call<number>('folder_read_all', { place, lists }),
+  moveTargets: (account: string) => call<MoveTarget[]>('move_targets', { account }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
   letterDelete: (id: number) => call<void>('letter_delete', { id }),
   letterFlag: (id: number, flag: 'seen' | 'flagged', on: boolean) => call<LetterView['flags']>('letter_flag', { id, flag, on }),

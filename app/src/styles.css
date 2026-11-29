@@ -523,3 +523,145 @@ select.chip {
 .when-item:first-child {
   border-top: 0;
 }
+
+/* Выбор писем: флажок вместо точки, полоса действий над списком; на телефоне — долгое нажатие. */
+
+.mail-check {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  min-height: 44px;
+}
+
+/* Флажку нужно место: на телефоне — пока идёт выбор, на компьютере — всегда (появляется при наведении), чтобы строки не прыгали. */
+
+.mail-row.selecting {
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+}
+
+.mail-box {
+  display: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--ink3, var(--ink2));
+  border-radius: 6px;
+  color: var(--bg);
+}
+
+.mail-row.selecting .mail-dot {
+  display: none;
+}
+
+.mail-row.selecting .mail-box {
+  display: grid;
+}
+
+.mail-row.selected {
+  background: var(--ownBg);
+}
+
+.mail-row.selected .mail-box {
+  border-color: var(--own);
+  background: var(--own);
+}
+
+@media (hover: hover) {
+  .mail-row.checkable {
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+  }
+
+  .mail-row.checkable:hover .mail-dot {
+    display: none;
+  }
+
+  .mail-row.checkable:hover .mail-box {
+    display: grid;
+  }
+}
+
+/* Полоса стоит на месте строки «Проверено…» и прилегает к списку (отрицательный отступ съедает зазор
+   столбца); при прокрутке остаётся сверху. Линия снизу — тенью: у списка своя линия сверху, они совпадают. */
+
+.select-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: -22px;
+  padding: 2px 0;
+  background: var(--bg);
+  box-shadow: 0 1px 0 var(--line);
+}
+
+.select-bar + .when {
+  margin-top: 12px;
+}
+
+.select-count {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.select-count .link-btn {
+  margin-left: 6px;
+  font-weight: 400;
+}
+
+.select-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+/* «Ещё» у письма: меню под кнопкой. */
+
+.menu-anchor {
+  position: relative;
+}
+
+.menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 240px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--bg);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.18);
+}
+
+.menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.menu button:hover {
+  background: var(--inset);
+}
+
+.move-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}

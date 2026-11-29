@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, message, type LetterView, type Person, type Plans, type ThreadLetter } from '../api';
 import { FOLDERS } from '../folders';
 import ListBand from './ListBand';
+import MovePicker from './MovePicker';
 import SealBand from './SealBand';
 import { Header, Icon } from '../ui';
 import When, { whenText } from './When';
@@ -102,6 +103,22 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
   const [images, setImages] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snoozing, setSnoozing] = useState(false);
+  // «Ещё»: непрочитанным, в папку, в спам; «В папку…» — выбор папки.
+  const [menu, setMenu] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const anchor = useRef<HTMLSpanElement>(null);
+  // Меню закрывается нажатием мимо него и клавишей Esc.
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (e: PointerEvent) => !anchor.current?.contains(e.target as Node) && setMenu(false);
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && setMenu(false);
+    document.addEventListener('pointerdown', outside);
+    window.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      window.removeEventListener('keydown', key);
+    };
+  }, [menu]);
 
   useEffect(() => {
     let live = true;
@@ -156,6 +173,34 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
       <button type="button" className="icon-btn" aria-label={l.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} disabled={busy} onClick={() => act(() => api.letterDelete(id), () => onGone(id, 'Письмо удалено'))}>
         <Icon name="trash" size={22} />
       </button>
+      <span className="menu-anchor" ref={anchor}>
+        <button type="button" className="icon-btn" aria-label="Ещё" aria-haspopup="menu" aria-expanded={menu} disabled={busy} onClick={() => setMenu(!menu)}>
+          <Icon name="more" size={22} stroke={2.5} />
+        </button>
+        {menu && (
+          <span className="menu" role="menu" onClick={() => setMenu(false)}>
+            <button type="button" role="menuitem" onClick={() => act(() => api.lettersAct([id], null, 'unread'), () => onGone(id, 'Письмо отмечено непрочитанным'))}>
+              <Icon name="mailunread" size={18} /> Отметить непрочитанным
+            </button>
+            {l.role !== 'drafts' && (
+              <button type="button" role="menuitem" onClick={() => setMoving(true)}>
+                <Icon name="move" size={18} /> В папку…
+              </button>
+            )}
+            {l.role === 'junk' ? (
+              <button type="button" role="menuitem" onClick={() => act(() => api.lettersAct([id], null, 'notspam'), () => onGone(id, 'Письмо перенесено во «Входящие»'))}>
+                <Icon name="inbox" size={18} /> Не спам
+              </button>
+            ) : (
+              !['drafts', 'sent', 'trash'].includes(l.role) && (
+                <button type="button" role="menuitem" onClick={() => act(() => api.lettersAct([id], null, 'spam'), () => onGone(id, 'Письмо перенесено в «Спам»'))}>
+                  <Icon name="spam" size={18} /> Это спам
+                </button>
+              )
+            )}
+          </span>
+        )}
+      </span>
     </span>
   );
 
@@ -164,6 +209,15 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
     <>
       {single && <Header title="" onBack={onBack} right={tools} />}
       {head}
+      {moving && l && (
+        <MovePicker
+          account={l.account}
+          current={l.folder}
+          busy={busy}
+          onCancel={() => setMoving(false)}
+          onPick={(t, title) => act(() => api.lettersAct([id], null, 'move', t.name), () => onGone(id, `Письмо перенесено в «${title}»`))}
+        />
+      )}
       {snoozing && l && (
         <When
           title="Отложить письмо до"
