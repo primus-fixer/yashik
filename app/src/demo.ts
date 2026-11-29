@@ -86,12 +86,18 @@ const claude = () => ({
   boxes: accounts.map((a) => ({ account: a.id, email: a.email, visible: claudeBoxes === null || claudeBoxes.includes(a.id) })),
   actions: claudeOn
     ? [
-        { at: Math.floor(Date.now() / 1000) - 120, tool: 'mail_draft', text: 'Claude подготовил черновик «Re: Отчёт за ноябрь»' },
-        { at: Math.floor(Date.now() / 1000) - 300, tool: 'mail_read', text: 'Claude прочитал письмо «Отчёт за ноябрь»' },
-        { at: Math.floor(Date.now() / 1000) - 320, tool: 'mail_search', text: 'Claude искал «отчёт ноябрь»' },
+        { id: 3, at: Math.floor(Date.now() / 1000) - 120, tool: 'mail_draft', text: 'Claude подготовил черновик «Re: Отчёт за ноябрь»' },
+        { id: 2, at: Math.floor(Date.now() / 1000) - 300, tool: 'mail_read', text: 'Claude прочитал письмо «Отчёт за ноябрь»' },
+        { id: 1, at: Math.floor(Date.now() / 1000) - 320, tool: 'mail_search', text: 'Claude искал «отчёт ноябрь»' },
       ]
     : [],
 });
+
+// Подписи ящиков и шаблоны писем.
+const demoSignatures: Record<string, string> = {};
+let demoTemplates: { id: string; title: string; subject: string; body: string; updated: number }[] = [
+  { id: 't1', title: 'Счёт отправлен', subject: 'Счёт за услуги', body: 'Добрый день!\n\nСчёт во вложении. Оплатить можно до конца месяца.\n', updated: 0 },
+];
 
 // Уведомления и трей (в демо — как на компьютере).
 let background = { notify: true, tray: true as boolean | null, autostart: false as boolean | null };
@@ -398,6 +404,22 @@ export const demo: Api = {
         ]
       : [],
   letterLink: async () => undefined,
+  claudeLog: async () => [],
+  claudeLogClear: async () => undefined,
+  signatures: async () => accounts.map((a) => ({ account: a.id, email: a.email, text: demoSignatures[a.id] ?? '' })),
+  signatureSet: async (account, text) => {
+    demoSignatures[account] = text;
+  },
+  templateList: async () => [...demoTemplates].sort((a, b) => a.title.localeCompare(b.title)),
+  templateSave: async (id, title, subject, body) => {
+    if (!title.trim() && !subject.trim() && !body.trim()) throw 'Шаблон пустой: впишите название или текст';
+    const t = { id: id ?? `t${Date.now()}`, title: title.trim() || subject.trim() || body.trim().split('\n')[0].slice(0, 40), subject, body, updated: now() };
+    demoTemplates = [...demoTemplates.filter((x) => x.id !== t.id), t];
+    return t;
+  },
+  templateDelete: async (id) => {
+    demoTemplates = demoTemplates.filter((x) => x.id !== id);
+  },
   composeKeys: async (account, to, cc, bcc) => {
     const addrs = [to, cc, bcc]
       .join(',')
@@ -438,7 +460,11 @@ export const demo: Api = {
   attachmentSave: async () => 'Загрузки/отчёт.pdf',
   letterDelete: async () => undefined,
   letterFlag: async (_id, flag, on) => ({ seen: true, flagged: flag === 'flagged' ? on : false, answered: false }),
-  composeNew: async () => blank(),
+  composeNew: async () => {
+    const d = blank();
+    const sig = demoSignatures[d.account] ?? '';
+    return { ...d, body: sig.trim() ? `\n\n-- \n${sig.trimEnd()}` : '' };
+  },
   composeReply: async (id, mode) => {
     const r = sample().find((x) => x.id === id);
     const fwd = mode === 'forward';

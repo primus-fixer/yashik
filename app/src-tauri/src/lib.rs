@@ -16,6 +16,7 @@ mod archive;
 mod claude;
 mod background;
 mod keys;
+mod texts;
 mod letters;
 mod mail;
 mod names;
@@ -308,6 +309,13 @@ pub fn run() {
             keys::crypt_export,
             keys::crypt_delete,
             keys::crypt_forget,
+            claude::claude_log,
+            claude::claude_log_clear,
+            texts::signatures,
+            texts::signature_set,
+            texts::template_list,
+            texts::template_save,
+            texts::template_delete,
             letters::attachment_save,
             letters::letter_delete,
             letters::letter_flag,

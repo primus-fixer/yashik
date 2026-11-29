@@ -10,6 +10,7 @@ import StorageSection from './Storage';
 import BackgroundSection from './Background';
 import ListsSection from './Lists';
 import CryptoSection from './Crypto';
+import TextsSection from './Texts';
 import ArchiveSection from './Archive';
 import ClaudeSection from './Claude';
 import WifiSection from './Wifi';
@@ -61,6 +62,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
       <BackgroundSection toast={nav.toast} />
 
       <ListsSection apart={apart} onChange={onApart} />
+
+      <TextsSection toast={nav.toast} synced={synced} accounts={accounts} />
 
       <CryptoSection toast={nav.toast} synced={synced} accounts={accounts} />
 

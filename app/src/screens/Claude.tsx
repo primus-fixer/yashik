@@ -7,6 +7,9 @@ const time = (ts: number) => new Date(ts * 1000).toLocaleString('ru-RU', { day: 
 /** Настройки → «Claude»: коннектор для приложения Claude на компьютере — искать и читать письма, готовить черновики. */
 export default function ClaudeSection({ toast, synced }: { toast: (text: string) => void; synced: number }) {
   const [c, setC] = useState<ClaudeStatus | null>(null);
+  // Журнал хранится на этом компьютере: сначала последние 10, дальше — «Показать ещё».
+  const [shown, setShown] = useState(10);
+  const [ended, setEnded] = useState(false);
 
   useEffect(() => {
     api.claudeStatus().then(setC, () => undefined);
@@ -15,7 +18,7 @@ export default function ClaudeSection({ toast, synced }: { toast: (text: string)
   // Новое обращение Claude — сразу в «Что делал Claude».
   useEffect(() => {
     let off: (() => void) | undefined;
-    api.onClaude((a) => setC((s) => s && { ...s, actions: [a, ...s.actions].slice(0, 50) })).then((f) => (off = f));
+    api.onClaude((a) => setC((s) => s && { ...s, actions: [a, ...s.actions] })).then((f) => (off = f));
     return () => off?.();
   }, []);
 
@@ -65,14 +68,46 @@ export default function ClaudeSection({ toast, synced }: { toast: (text: string)
           <p className="small muted">Расширение открывают двойным щелчком: приложение Claude спросит, установить ли его. «Ящик» при этом должен быть запущен — хоть значком в трее.</p>
           {c.actions.length > 0 && (
             <div className="stack-s">
-              <p className="small muted">Что делал Claude:</p>
+              <p className="small muted">Что делал Claude (журнал хранится на этом компьютере, последние 500 обращений):</p>
               <div className="folder-list">
-                {c.actions.slice(0, 10).map((a, i) => (
-                  <div key={i} className="row">
+                {c.actions.slice(0, shown).map((a) => (
+                  <div key={a.id} className="row">
                     <span className="small">{a.text}</span>
                     <span className="small muted">{time(a.at)}</span>
                   </div>
                 ))}
+              </div>
+              <div className="key-actions">
+                {!ended && (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => {
+                      const have = c.actions.length;
+                      if (shown < have) return setShown(shown + 20);
+                      const last = c.actions[have - 1];
+                      api.claudeLog(last.id).then((more) => {
+                        if (more.length === 0) return setEnded(true);
+                        setC({ ...c, actions: [...c.actions, ...more] });
+                        setShown(shown + 20);
+                      }, (e) => toast(message(e)));
+                    }}
+                  >
+                    Показать ещё
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="link-btn warn-text"
+                  onClick={() =>
+                    api.claudeLogClear().then(() => {
+                      setC({ ...c, actions: [] });
+                      toast('Журнал очищен');
+                    }, (e) => toast(message(e)))
+                  }
+                >
+                  Очистить журнал
+                </button>
               </div>
             </div>
           )}

@@ -44,6 +44,164 @@ pub struct Draft {
     /// Зашифровать письмо: у всех получателей должны быть ключи.
     #[serde(default)]
     pub encrypt: bool,
+    /// Оформленный текст (HTML из редактора): письмо уходит и с ним, и простым текстом (`body` при этом не
+    /// нужен — текст получается из HTML).
+    #[serde(default)]
+    pub html: Option<String>,
+}
+
+/// HTML нового письма — только оформление текста: абзацы, выделение, списки, цитаты, ссылки. Остальное
+/// (скрипты, стили, картинки из сети) убирается.
+pub fn clean_html(html: &str) -> String {
+    let mut b = ammonia::Builder::empty();
+    b.add_tags(["p", "br", "div", "b", "strong", "i", "em", "u", "s", "strike", "ul", "ol", "li", "a", "blockquote", "pre", "code", "h1", "h2", "h3", "hr"])
+        .add_tag_attributes("a", ["href"])
+        .url_schemes(["http", "https", "mailto"].into_iter().collect())
+        .link_rel(Some("noopener noreferrer"));
+    b.clean(html).to_string()
+}
+
+/// Текст из HTML нового письма: абзацы — строками, список — «• » и «1. », цитата — «> », ссылка — «текст
+/// (адрес)».
+pub fn html_text(html: &str) -> String {
+    struct Lines {
+        done: Vec<(usize, String)>,
+        cur: String,
+        cur_quote: usize,
+        quote: usize,
+    }
+    impl Lines {
+        fn push(&mut self, text: &str) {
+            if self.cur.is_empty() {
+                self.cur_quote = self.quote;
+            }
+            self.cur.push_str(text);
+        }
+        /// Перевод строки (<br>): строка заканчивается, даже пустая.
+        fn br(&mut self) {
+            let q = if self.cur.is_empty() { self.quote } else { self.cur_quote };
+            self.done.push((q, std::mem::take(&mut self.cur).trim_end().to_string()));
+        }
+        /// Граница блока: начатая строка заканчивается.
+        fn block(&mut self) {
+            if !self.cur.trim().is_empty() {
+                self.br();
+            } else {
+                self.cur.clear();
+            }
+        }
+        fn blank(&mut self) {
+            self.block();
+            self.done.push((self.quote, String::new()));
+        }
+    }
+    let clean = clean_html(html);
+    let mut l = Lines { done: Vec::new(), cur: String::new(), cur_quote: 0, quote: 0 };
+    let mut lists: Vec<(bool, usize)> = Vec::new();
+    let mut href: Vec<Option<String>> = Vec::new();
+    let mut link_text = String::new();
+    let mut rest = clean.as_str();
+    while !rest.is_empty() {
+        if let Some(stripped) = rest.strip_prefix('<') {
+            let end = stripped.find('>').map_or(stripped.len(), |p| p + 1);
+            let tag = &stripped[..end.saturating_sub(1)];
+            rest = &stripped[end.min(stripped.len())..];
+            let closing = tag.starts_with('/');
+            let name = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+            match (name.as_str(), closing) {
+                ("br", _) => l.br(),
+                ("p" | "h1" | "h2" | "h3", true) => l.blank(),
+                ("p" | "div" | "h1" | "h2" | "h3" | "pre" | "li", _) => l.block(),
+                ("hr", _) => {
+                    l.block();
+                    l.push("----------");
+                    l.block();
+                }
+                ("blockquote", false) => {
+                    l.block();
+                    l.quote += 1;
+                }
+                ("blockquote", true) => {
+                    l.block();
+                    l.quote = l.quote.saturating_sub(1);
+                }
+                ("ul" | "ol", false) => {
+                    l.block();
+                    lists.push((name == "ol", 0));
+                }
+                ("ul" | "ol", true) => {
+                    l.block();
+                    lists.pop();
+                }
+                _ => {}
+            }
+            if name == "li" && !closing {
+                let depth = lists.len().saturating_sub(1);
+                let mark = match lists.last_mut() {
+                    Some((true, n)) => {
+                        *n += 1;
+                        format!("{n}. ")
+                    }
+                    _ => "• ".to_string(),
+                };
+                l.push(&format!("{}{mark}", "  ".repeat(depth)));
+            }
+            if name == "a" && !closing {
+                href.push(tag.split("href=\"").nth(1).and_then(|r| r.split('"').next()).map(entities));
+                link_text.clear();
+            }
+            if name == "a" && closing {
+                if let Some(Some(h)) = href.pop() {
+                    let shown = link_text.trim();
+                    let bare = h.strip_prefix("mailto:").unwrap_or(&h);
+                    if !shown.is_empty() && shown != bare && shown != h {
+                        l.push(&format!(" ({bare})"));
+                    }
+                }
+            }
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            // Переводы строк в HTML — просто пробелы.
+            let text = entities(&rest[..end]).replace(['\n', '\r'], " ");
+            rest = &rest[end..];
+            if !href.is_empty() {
+                link_text.push_str(&text);
+            }
+            if !(l.cur.is_empty() && text.trim().is_empty()) {
+                l.push(&text);
+            }
+        }
+    }
+    l.block();
+    // Строки с «> » по уровню цитаты; не больше одной пустой строки подряд.
+    let mut out: Vec<String> = Vec::new();
+    for (q, text) in l.done {
+        let mut line = format!("{}{}", "> ".repeat(q), text.trim_start()).trim_end().to_string();
+        // Разделитель подписи — «-- » с пробелом (RFC 3676).
+        if line == "--" {
+            line.push(' ');
+        }
+        if line.is_empty() && out.last().is_none_or(|p| p.is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|x| x.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// Сущности HTML, которые оставляет ammonia.
+fn entities(s: &str) -> String {
+    s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// HTML письма: оформление — и в почтовых программах без стилей письма читается так же.
+fn html_document(body: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div style=\"font-family: Arial, sans-serif; font-size: 15px; line-height: 1.5\">{body}</div></body></html>"
+    )
 }
 
 /// Адреса из строки «Имя <адрес>, адрес; …». Пустая строка — пустой список.
@@ -160,10 +318,19 @@ fn build_with(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)],
         }
         m
     };
-    let text = d.body.replace("\r\n", "\n");
+    // Оформленное письмо — HTML и текст из него (для программ без HTML и для поиска); простое — только текст.
+    let html = d.html.as_deref().map(clean_html).filter(|h| !html_text(h).is_empty() || h.contains("<a"));
+    let text = match &html {
+        Some(h) => html_text(h),
+        None => d.body.replace("\r\n", "\n"),
+    };
+    let html = html.map(|h| html_document(&h));
     let mut m = match &crypt.lock {
         None => {
             let mut m = heads(d.subject.trim().to_string(), !for_send).text_body(text);
+            if let Some(h) = html {
+                m = m.html_body(h);
+            }
             for (name, mime, data) in files {
                 m = m.attachment(mime.clone(), name.clone(), data.clone());
             }
@@ -171,14 +338,23 @@ fn build_with(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)],
         }
         Some(lock) => {
             // Внутри — всё письмо; protected-headers="v1": тема и адреса внутри — настоящие.
+            let protected = |ct: &'static str| ContentType::new(ct).attribute("protected-headers", "v1");
+            let content = |text: String, html: Option<String>, top: bool| match html {
+                Some(h) => {
+                    let ct = if top { protected("multipart/alternative") } else { ContentType::new("multipart/alternative") };
+                    MimePart::new(ct, vec![MimePart::new("text/plain", text), MimePart::new("text/html", h)])
+                }
+                None if top => MimePart::new(ContentType::new("text/plain").attribute("charset", "utf-8").attribute("protected-headers", "v1"), text),
+                None => MimePart::new("text/plain", text),
+            };
             let body = if files.is_empty() {
-                MimePart::new(ContentType::new("text/plain").attribute("charset", "utf-8").attribute("protected-headers", "v1"), text)
+                content(text, html, true)
             } else {
-                let mut parts = vec![MimePart::new("text/plain", text)];
+                let mut parts = vec![content(text, html, false)];
                 for (name, mime, data) in files {
                     parts.push(MimePart::new(mime.clone(), data.clone()).attachment(name.clone()));
                 }
-                MimePart::new(ContentType::new("multipart/mixed").attribute("protected-headers", "v1"), parts)
+                MimePart::new(protected("multipart/mixed"), parts)
             };
             let inner = heads(d.subject.trim().to_string(), false).body(body).write_to_vec().map_err(|e| format!("письмо не собралось: {e}"))?;
             let armored = crate::crypt::encrypt(&inner, lock)?.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -291,6 +467,8 @@ pub fn from_draft(letter: &Letter, account: &Account, id: i64) -> Draft {
         references: letter.references.clone(),
         forward: (!letter.attachments.is_empty()).then_some(id),
         replaces: Some(id),
+        // Оформленный черновик — с оформлением (свой HTML: «Ящик» его и написал).
+        html: letter.html.as_deref().map(clean_html),
         ..Default::default()
     }
 }
@@ -424,6 +602,30 @@ mod tests {
         assert_eq!(f.subject, "Fwd: Re: Plan");
         assert!(f.to.is_empty() && f.forward == Some(7));
         assert!(f.body.contains("От: Юлия <julia@example.com>") && f.body.contains("Line one"));
+    }
+
+    #[test]
+    fn formatted_letter_goes_with_html_and_text() {
+        let html = "<div>Привет, Юля!</div><div><br></div><div>Вот <b>план</b>:</div><ul><li>первое</li><li>второе</li></ul><ol><li>раз</li><li>два</li></ol>\
+<blockquote>цитата<br>вторая строка</blockquote><div><a href=\"https://example.com\">сайт</a> и <a href=\"mailto:a@b.c\">a@b.c</a></div>\
+<script>alert(1)</script><img src=\"https://track.example/x.png\"><p style=\"color:red\" onclick=\"x()\">Абзац</p><p>Ещё</p>";
+        assert_eq!(html_text(html), "Привет, Юля!\n\nВот план:\n• первое\n• второе\n1. раз\n2. два\n> цитата\n> вторая строка\nсайт (https://example.com) и a@b.c\nАбзац\n\nЕщё");
+        assert_eq!(html_text("<div>Текст</div><div><br></div><div>-- </div><div>Иван</div>"), "Текст\n\n-- \nИван");
+        let clean = clean_html(html);
+        assert!(!clean.contains("script") && !clean.contains("img") && !clean.contains("onclick") && !clean.contains("style"));
+        assert!(clean.contains("<b>план</b>") && clean.contains("<blockquote>"));
+        let d = Draft { to: "julia@example.com".into(), subject: "План".into(), html: Some(html.into()), ..Default::default() };
+        let sent = build(&me(), &d, &[], true, 1_763_442_000, &Crypt::default()).unwrap();
+        let l = letter::parse(&sent.raw, false);
+        assert!(l.html.as_deref().is_some_and(|h| h.contains("<b>план</b>")), "{:?}", l.html);
+        assert!(l.text.contains("• первое") && l.text.contains("> цитата"));
+        assert!(String::from_utf8_lossy(&sent.raw).contains("multipart/alternative"));
+        // Черновик с оформлением открывается с ним же.
+        let draft = from_draft(&l, &me(), 5);
+        assert!(draft.html.as_deref().is_some_and(|h| h.contains("<b>план</b>")));
+        // Пустой HTML — простое письмо.
+        let plain = build(&me(), &Draft { to: "a@b.c".into(), body: "текст".into(), html: Some("<div><br></div>".into()), ..Default::default() }, &[], true, 0, &Crypt::default()).unwrap();
+        assert!(!String::from_utf8_lossy(&plain.raw).contains("text/html"));
     }
 
     #[test]

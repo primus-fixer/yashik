@@ -196,6 +196,102 @@
   line-height: 21px;
 }
 
+/* «Текст» в новом письме: справа — «Оформление» и «Шаблоны». */
+
+.compose-text-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.compose-text-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.compose-text-tools .link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.compose-templates {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card, var(--inset));
+}
+
+.compose-templates .link-btn {
+  align-self: flex-start;
+  margin: 4px 8px;
+}
+
+/* Редактор оформления: кнопки над полем, поле растёт с текстом. */
+
+.editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.editor-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.editor-tools .icon-btn {
+  width: 36px;
+  height: 36px;
+}
+
+.editor-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.editor-link .input {
+  flex: 1 1 240px;
+}
+
+.editor-body {
+  min-height: 240px;
+  padding: 10px 12px;
+  line-height: 21px;
+  overflow-wrap: anywhere;
+  outline: none;
+  cursor: text;
+}
+
+.editor-body blockquote {
+  margin: 4px 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--line);
+  color: var(--ink2);
+}
+
+.editor-body ul,
+.editor-body ol {
+  margin: 4px 0;
+  padding-left: 24px;
+}
+
+.editor-body a {
+  color: var(--own);
+}
+
+.editor.off .editor-body {
+  opacity: 0.6;
+}
+
 .hints {
   position: absolute;
   top: 100%;

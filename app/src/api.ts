@@ -65,7 +65,10 @@ export type ArchiveInfo = { account: string; made: number; letters: number; fold
 export type Restored = { added: number; skipped: number };
 
 /** Коннектор для приложения Claude: включён ли, можно ли черновики, какие ящики видит, что делал. */
-export type ClaudeAction = { at: number; tool: string; text: string };
+export type ClaudeAction = { id: number; at: number; tool: string; text: string };
+/** Подпись ящика и шаблон письма (записи на всех устройствах). */
+export type SignatureView = { account: string; email: string; text: string };
+export type Template = { id: string; title: string; subject: string; body: string; updated: number };
 export type ClaudeStatus = { desktop: boolean; on: boolean; write: boolean; boxes: { account: string; email: string; visible: boolean }[]; actions: ClaudeAction[] };
 
 /** Своя папка ящика: имя на сервере и для экрана, сколько писем и непрочитанных. */
@@ -144,6 +147,8 @@ export type Draft = {
   replaces: number | null;
   /** Зашифровать (у всех получателей должны быть ключи). */
   encrypt?: boolean;
+  /** Оформленный текст (HTML редактора); null — простой текст. */
+  html?: string | null;
 };
 
 /** Подпись письма: верна (ключом с этим отпечатком), проверить нечем, не сходится. */
@@ -220,6 +225,15 @@ const real = {
   claudeStatus: () => call<ClaudeStatus>('claude_status'),
   claudeSet: (on: boolean, write: boolean, boxes: string[]) => call<ClaudeStatus>('claude_set', { on, write, boxes }),
   claudeBundle: () => call<string>('claude_bundle'),
+  /** Журнал обращений Claude — раньше записи before; очистить. */
+  claudeLog: (before: number) => call<ClaudeAction[]>('claude_log', { before }),
+  claudeLogClear: () => call<void>('claude_log_clear'),
+  // Подписи ящиков и шаблоны писем.
+  signatures: () => call<SignatureView[]>('signatures'),
+  signatureSet: (account: string, text: string) => call<void>('signature_set', { account, text }),
+  templateList: () => call<Template[]>('template_list'),
+  templateSave: (id: string | null, title: string, subject: string, body: string) => call<Template>('template_save', { id, title, subject, body }),
+  templateDelete: (id: string) => call<void>('template_delete', { id }),
   onClaude: async (listener: (a: ClaudeAction) => void) => (await import('@tauri-apps/api/event')).listen<ClaudeAction>('claude', (ev) => listener(ev.payload)),
   // Архив ящика: сделать, выбрать файл, проверить, что в нём, восстановить, показать в папке.
   archiveMake: (account: string, password: string) => call<ArchiveDone>('archive_make', { account, password }),
