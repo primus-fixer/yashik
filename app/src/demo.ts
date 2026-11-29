@@ -1,6 +1,6 @@
 // Демо в браузере (`npm run dev`): те же команды, что у приложения, но в памяти — для разработки экранов
 // без Tauri. Связи по Wi-Fi и облака здесь нет: разделы показывают, как они выглядят.
-import type { AccountView, Api, Background, Draft, Keep, Later, LetterView, LockStatus, MessageRow, Snooze } from './api';
+import type { AccountView, Api, Background, BackupLast, BackupStatus, Draft, Keep, Later, LetterView, LockStatus, MessageRow, Snooze } from './api';
 import { providerOf } from './providers';
 import type { CloudStatus, LanView } from '@primus-fixer/kit/ui';
 
@@ -103,6 +103,12 @@ let demoTemplates: { id: string; title: string; subject: string; body: string; u
 // Демо — как на компьютере (трей); на узком окне — как на телефоне: режим почты в фоне вместо трея.
 const phoneDemo = !window.matchMedia('(min-width: 900px)').matches;
 let background: Background = { notify: true, tray: phoneDemo ? null : true, autostart: phoneDemo ? null : false, mode: phoneDemo ? 'open' : null };
+
+// Резервная копия в демо — понарошку: файл не пишется, восстановление не работает.
+const BACKUP_DIR = 'Документы/Ящик — копии';
+let backup: BackupStatus = { desktop: !phoneDemo, password: false, dir: BACKUP_DIR, chosen: false, every: 'day', keep: 14, last: null, shared: null, error: null, running: false, cloud: false };
+const backupView = (): BackupStatus => ({ ...backup, keep: backup.every === 'week' ? 8 : 14 });
+const NO_RESTORE = 'В демо восстановление не работает';
 
 // Отложенные и письма на потом (в приложении — записи kit на всех устройствах).
 let snoozes: Snooze[] = [];
@@ -402,6 +408,41 @@ export const demo: Api = {
   },
   archiveReveal: async () => undefined,
   onArchive: quiet,
+  backupStatus: async () => backupView(),
+  backupPassword: async (password) => {
+    if ([...password].length < 8) throw new Error('Пароль копий — не короче 8 символов');
+    backup.password = true;
+    return backupView();
+  },
+  backupEvery: async (every) => {
+    backup.every = every;
+    return backupView();
+  },
+  backupDir: async (path) => {
+    backup = { ...backup, dir: path ?? BACKUP_DIR, chosen: !!path };
+    return backupView();
+  },
+  backupPickDir: async () => backupView(),
+  backupNow: async () => {
+    await new Promise((r) => setTimeout(r, 400));
+    const at = Math.floor(Date.now() / 1000);
+    const d = new Date();
+    const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+    const last: BackupLast = { at, path: `${backup.dir}/Ящик копия ${stamp}.yashik`, auto: false, bytes: 18_400, events: 42, accounts: accounts.length };
+    backup = { ...backup, last, shared: `${at}|Демо` };
+    return last;
+  },
+  backupUpload: async () => {
+    throw new Error(NO_RESTORE);
+  },
+  backupInspect: async () => {
+    throw new Error(NO_RESTORE);
+  },
+  backupRestore: async () => {
+    throw new Error(NO_RESTORE);
+  },
+  backupDiscard: async () => undefined,
+  onBackup: quiet,
   backgroundSet: async (change) => {
     const tray = change.tray ?? background.tray;
     background = { notify: change.notify ?? background.notify, tray, autostart: tray === false ? false : (change.autostart ?? background.autostart), mode: change.mode ?? background.mode };

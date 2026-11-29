@@ -66,6 +66,29 @@ export type ArchiveChecked = { account: string; made: number; letters: number; f
 export type ArchiveInfo = { account: string; made: number; letters: number; folders: number };
 export type Restored = { added: number; skipped: number };
 
+/** Резервная копия: ящики, пароли, ключи, подписи и шаблоны, сроки — файлом, зашифрованным паролем копий. */
+export type BackupEvery = 'day' | 'week' | 'off';
+export type BackupLast = { at: number; path: string; auto: boolean; bytes: number; events: number; accounts: number };
+export type BackupStatus = {
+  /** Копии делает это устройство (компьютер). */
+  desktop: boolean;
+  password: boolean;
+  dir: string;
+  /** Папку выбрали, а не папка по умолчанию. */
+  chosen: boolean;
+  every: BackupEvery;
+  keep: number;
+  last: BackupLast | null;
+  /** Последняя копия с любого устройства: «секунды|устройство». */
+  shared: string | null;
+  error: string | null;
+  running: boolean;
+  /** Подключено облако: оно зашифровано тем же паролем. */
+  cloud: boolean;
+};
+export type BackupInfo = { created: number; device: string; app: string; accounts: number; events: number; bytes: number };
+export type BackupRestored = { events: number; accounts: number };
+
 /** Коннектор для приложения Claude: включён ли, можно ли черновики, какие ящики видит, что делал. */
 export type ClaudeAction = { id: number; at: number; tool: string; text: string };
 /** Подпись ящика и шаблон письма (записи на всех устройствах). */
@@ -198,6 +221,8 @@ export type Keep = 'month' | 'half' | 'year' | 'all';
 export type Storage = { keep: Keep; letters: number; bodies: number; body_bytes: number; db_bytes: number };
 
 const call = async <T,>(cmd: string, args?: Record<string, unknown>) => (await import('@tauri-apps/api/core')).invoke<T>(cmd, args);
+/** Файл копии уходит в ядро кусками по 4 МБ. */
+const UPLOAD_CHUNK = 4 << 20;
 
 const real = {
   // Вход по PIN-коду, отпечатку и Windows Hello — команды kit-tauri.
@@ -258,6 +283,32 @@ const real = {
   archiveInfo: (path: string, password: string) => call<ArchiveInfo>('archive_info', { path, password }),
   archiveRestore: (account: string, path: string, password: string) => call<Restored>('archive_restore', { account, path, password }),
   archiveReveal: (path: string) => call<void>('archive_reveal', { path }),
+  backupStatus: () => call<BackupStatus>('backup_status'),
+  backupPassword: (password: string) => call<BackupStatus>('backup_password', { password }),
+  backupEvery: (every: BackupEvery) => call<BackupStatus>('backup_every', { every }),
+  /** Папка копий: путь или null — папка по умолчанию. */
+  backupDir: (path: string | null) => call<BackupStatus>('backup_dir', { path }),
+  backupPickDir: () => call<BackupStatus>('backup_pick_dir'),
+  backupNow: () => call<BackupLast>('backup_now'),
+  /** Загружает файл копии кусками (на телефоне его иначе не прочитать) и возвращает номер загрузки. */
+  backupUpload: async (file: File, progress?: (done: number) => void): Promise<string> => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    let id = 'new';
+    for (let at = 0; at < file.size || at === 0; at += UPLOAD_CHUNK) {
+      const part = new Uint8Array(await file.slice(at, at + UPLOAD_CHUNK).arrayBuffer());
+      const r = await invoke<{ id: string; size: number }>('backup_upload', part, { headers: { 'x-upload': id, 'x-offset': String(at) } });
+      id = r.id;
+      progress?.(r.size);
+      if (file.size === 0) break;
+    }
+    return id;
+  },
+  /** Что в копии: проверяет пароль и файл целиком, ничего не меняя. */
+  backupInspect: (id: string, password: string) => call<BackupInfo>('backup_inspect', { id, password }),
+  backupRestore: (id: string, password: string) => call<BackupRestored>('backup_restore', { id, password }),
+  backupDiscard: (id: string) => call<void>('backup_discard', { id }),
+  /** Автокопия сделана или не получилась — обновить раздел копий. */
+  onBackup: async (listener: () => void) => (await import('@tauri-apps/api/event')).listen('backup', () => listener()),
   onArchive: async (listener: (p: Progress) => void) => (await import('@tauri-apps/api/event')).listen<Progress>('archive', (ev) => listener(ev.payload)),
   backgroundSet: (change: { notify?: boolean; tray?: boolean; autostart?: boolean; mode?: BgMode }) => call<Background>('background_set', change),
   letterLink: (url: string) => call<void>('letter_link', { url }),
