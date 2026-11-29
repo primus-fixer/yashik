@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_notification::NotificationExt;
-use yashik_core::maildb;
+use yashik_core::{maildb, Store};
 
 /// Уведомлять о новых письмах: on / off (по умолчанию — да).
 const NOTIFY: &str = "mail.notify";
@@ -18,12 +18,57 @@ const BACKGROUND: &str = "mail.background";
 const NOTIFIED: &str = "mail.notified";
 /// Сказали ли, что «Ящик» остался в трее, — один раз.
 const TOLD: &str = "mail.tray_told";
+/// Когда окно «Ящика» было на виду (секунды Unix; 0 — ушло с экрана). Служба на Android, которая работает
+/// в своём процессе, в это время о письмах не уведомляет: их и так видно.
+const FRONT_AT: &str = "mail.front_at";
+/// Почта в фоне на Android: open — только пока «Ящик» открыт, every15 — раз в 15 минут, instant — сразу
+/// (служба со значком в шторке). У каждого устройства своя.
+const MODE: &str = "mail.android";
 
 /// Окно «Ящика» на виду: о письмах, которые и так видно, не уведомлять.
 static FRONT: AtomicBool = AtomicBool::new(true);
 
-pub fn on_focus(focused: bool) {
+pub fn on_focus(app: &AppHandle, focused: bool) {
     FRONT.store(focused, Ordering::Relaxed);
+    if let Ok(st) = app.state::<AppState>().store.lock() {
+        let _ = st.set_meta(FRONT_AT, &if focused { yashik_core::mailsync::now() } else { 0 }.to_string());
+    }
+}
+
+/// Окно было на виду за последние 6 минут: оно обновляет отметку при каждой проверке почты (раз в 5 минут
+/// и по сигналу сервера), а если приложение закрылось, не убрав её, — через 6 минут она уже не считается.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn front_recent(st: &Store) -> bool {
+    st.meta(FRONT_AT).ok().flatten().and_then(|v| v.parse::<i64>().ok()).is_some_and(|t| t > 0 && yashik_core::mailsync::now() - t < 6 * 60)
+}
+
+/// Что сказать о новых письмах во «Входящих»: заголовок и текст уведомления — или ничего. Уведомлённые
+/// запоминаются, о письмах, пришедших до установки, — молчим; рассылки (если они отдельно) — без
+/// уведомлений. `quiet` — сейчас не уведомлять (окно на виду), но запомнить. Общая для окна и для службы
+/// на Android: одна отметка в базе — и одно уведомление на письмо, кто бы его ни заметил первым.
+pub(crate) fn notice(st: &Store, quiet: bool) -> Option<(String, String)> {
+    let now = yashik_core::mailsync::now();
+    let apart = crate::mail::lists_apart_in(st);
+    let last: Option<i64> = st.meta(NOTIFIED).ok().flatten().and_then(|v| v.parse().ok());
+    let Some(last) = last else {
+        // Первый раз — только запомнить: о письмах, которые пришли до установки, не уведомлять.
+        let _ = st.set_meta(NOTIFIED, &now.to_string());
+        return None;
+    };
+    let (fresh, total) = maildb::fresh_inbox(st.conn(), last, 3, !apart).unwrap_or_default();
+    if let Some(newest) = fresh.first() {
+        let _ = st.set_meta(NOTIFIED, &newest.date.max(last).to_string());
+    }
+    if fresh.is_empty() || quiet || st.meta(NOTIFY).ok().flatten().as_deref() == Some("off") {
+        return None;
+    }
+    Some(if total == 1 {
+        (fresh[0].who.clone(), if fresh[0].subject.is_empty() { "(без темы)".to_string() } else { fresh[0].subject.clone() })
+    } else {
+        let mut who: Vec<&str> = fresh.iter().map(|f| f.who.as_str()).collect();
+        who.dedup();
+        (format!("{total} {}", letters(total)), format!("От: {}{}", who.join(", "), if total as usize > fresh.len() { " и других" } else { "" }))
+    })
 }
 
 fn meta(state: &AppState, key: &str) -> Option<String> {
@@ -51,36 +96,21 @@ pub fn keep_running(app: &AppHandle) -> bool {
 /// подсказку значка в трее — сколько непрочитанных.
 pub fn after_sync(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let now = yashik_core::mailsync::now();
-    // Рассылки отдельно — о них не уведомлять и в непрочитанных не считать.
-    let apart = crate::mail::lists_apart(&state);
-    let (fresh, total, unread) = {
+    let front = FRONT.load(Ordering::Relaxed) && visible(app);
+    let (notice, unread) = {
         let Ok(st) = state.store() else { return };
-        let last: Option<i64> = st.meta(NOTIFIED).ok().flatten().and_then(|v| v.parse().ok());
-        let Some(last) = last else {
-            // Первый раз — только запомнить: о письмах, которые пришли до установки, не уведомлять.
-            let _ = st.set_meta(NOTIFIED, &now.to_string());
-            return;
-        };
-        let (fresh, total) = maildb::fresh_inbox(st.conn(), last, 3, !apart).unwrap_or_default();
-        if let Some(newest) = fresh.first() {
-            let _ = st.set_meta(NOTIFIED, &newest.date.max(last).to_string());
+        if front {
+            let _ = st.set_meta(FRONT_AT, &yashik_core::mailsync::now().to_string());
         }
+        // Рассылки отдельно — о них не уведомлять и в непрочитанных не считать.
+        let apart = crate::mail::lists_apart_in(&st);
         let unread = maildb::unread(st.conn(), apart).unwrap_or_default().into_iter().find(|(r, _)| r == "inbox").map_or(0, |(_, n)| n);
-        (fresh, total, unread)
+        (notice(&st, front), unread)
     };
     tooltip(app, unread);
-    if fresh.is_empty() || !on(&state, NOTIFY) || (FRONT.load(Ordering::Relaxed) && visible(app)) {
-        return;
+    if let Some((title, body)) = notice {
+        let _ = app.notification().builder().title(title).body(body).show();
     }
-    let (title, body) = if total == 1 {
-        (fresh[0].who.clone(), if fresh[0].subject.is_empty() { "(без темы)".to_string() } else { fresh[0].subject.clone() })
-    } else {
-        let mut who: Vec<&str> = fresh.iter().map(|f| f.who.as_str()).collect();
-        who.dedup();
-        (format!("{total} {}", letters(total)), format!("От: {}{}", who.join(", "), if total as usize > fresh.len() { " и других" } else { "" }))
-    };
-    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 /// «1 новое письмо», «3 новых письма», «5 новых писем».
@@ -159,6 +189,34 @@ pub struct Background {
     tray: Option<bool>,
     /// Только компьютер: запускаться вместе с ним — сразу в трей.
     autostart: Option<bool>,
+    /// Только телефон: проверка почты, когда «Ящик» закрыт, — open, every15, instant.
+    mode: Option<String>,
+}
+
+/// Режим почты в фоне на Android. Читается мимо блокировки PIN-кодом: при запуске «Ящик» ещё заблокирован,
+/// а службу нужно оставить, как настроили.
+fn mode(state: &AppState) -> String {
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|st| st.meta(MODE).ok().flatten())
+        .filter(|m| tauri_plugin_yashik_mail::MODES.contains(&m.as_str()))
+        .unwrap_or_else(|| "open".into())
+}
+
+/// Поставить режим почты в фоне — при запуске (служба могла остановиться: телефон выключали, «Ящик»
+/// обновили) и из настроек. На компьютере ничего не делает.
+pub fn apply_mode(app: &AppHandle) -> Res<()> {
+    #[cfg(mobile)]
+    {
+        use tauri_plugin_yashik_mail::MailBgExt;
+        let dir = app.path().app_data_dir().map_err(err)?;
+        app.mail_bg().apply(&mode(&app.state::<AppState>()), &dir.to_string_lossy())?;
+    }
+    #[cfg(desktop)]
+    let _ = app;
+    Ok(())
 }
 
 #[allow(unused_variables)]
@@ -174,24 +232,39 @@ fn autostart_on(app: &AppHandle) -> Option<bool> {
 
 #[tauri::command]
 pub fn background_get(app: AppHandle, state: State<'_, AppState>) -> Background {
-    Background { notify: on(&state, NOTIFY), tray: cfg!(desktop).then(|| on(&state, BACKGROUND)), autostart: autostart_on(&app) }
+    Background { notify: on(&state, NOTIFY), tray: cfg!(desktop).then(|| on(&state, BACKGROUND)), autostart: autostart_on(&app), mode: cfg!(mobile).then(|| mode(&state)) }
 }
 
 /// Включить или выключить уведомления (на телефоне — спросить разрешение), работу в трее и запуск вместе
 /// с компьютером (без работы в трее он бессмыслен — выключается вместе с ней).
 #[tauri::command]
-pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option<bool>, tray: Option<bool>, autostart: Option<bool>) -> Res<Background> {
-    if let Some(n) = notify {
-        if n {
-            #[cfg(mobile)]
-            {
-                use tauri_plugin_notification::PermissionState;
-                if app.notification().permission_state().map_err(err)? != PermissionState::Granted && app.notification().request_permission().map_err(err)? != PermissionState::Granted {
-                    return Err("Уведомления запрещены в настройках телефона — разрешите их «Ящику»".into());
-                }
+pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option<bool>, tray: Option<bool>, autostart: Option<bool>, mode: Option<String>) -> Res<Background> {
+    // Уведомления на телефоне — с разрешения: без него ни окно, ни служба показать их не смогут.
+    let allowed = || -> Res<()> {
+        #[cfg(mobile)]
+        {
+            use tauri_plugin_notification::PermissionState;
+            if app.notification().permission_state().map_err(err)? != PermissionState::Granted && app.notification().request_permission().map_err(err)? != PermissionState::Granted {
+                return Err("Уведомления запрещены в настройках телефона — разрешите их «Ящику»".into());
             }
         }
+        Ok(())
+    };
+    if let Some(n) = notify {
+        if n {
+            allowed()?;
+        }
         state.store()?.set_meta(NOTIFY, if n { "on" } else { "off" }).map_err(err)?;
+    }
+    if let Some(m) = mode {
+        if !tauri_plugin_yashik_mail::MODES.contains(&m.as_str()) {
+            return Err("неизвестный режим".into());
+        }
+        if m != "open" {
+            allowed()?;
+        }
+        state.store()?.set_meta(MODE, &m).map_err(err)?;
+        apply_mode(&app)?;
     }
     if let Some(t) = tray {
         state.store()?.set_meta(BACKGROUND, if t { "on" } else { "off" }).map_err(err)?;

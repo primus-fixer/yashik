@@ -1,6 +1,6 @@
 // Демо в браузере (`npm run dev`): те же команды, что у приложения, но в памяти — для разработки экранов
 // без Tauri. Связи по Wi-Fi и облака здесь нет: разделы показывают, как они выглядят.
-import type { AccountView, Api, Draft, Keep, Later, LetterView, LockStatus, MessageRow, Snooze } from './api';
+import type { AccountView, Api, Background, Draft, Keep, Later, LetterView, LockStatus, MessageRow, Snooze } from './api';
 import { providerOf } from './providers';
 import type { CloudStatus, LanView } from '@primus-fixer/kit/ui';
 
@@ -100,7 +100,9 @@ let demoTemplates: { id: string; title: string; subject: string; body: string; u
 ];
 
 // Уведомления и трей (в демо — как на компьютере).
-let background = { notify: true, tray: true as boolean | null, autostart: false as boolean | null };
+// Демо — как на компьютере (трей); на узком окне — как на телефоне: режим почты в фоне вместо трея.
+const phoneDemo = !window.matchMedia('(min-width: 900px)').matches;
+let background: Background = { notify: true, tray: phoneDemo ? null : true, autostart: phoneDemo ? null : false, mode: phoneDemo ? 'open' : null };
 
 // Отложенные и письма на потом (в приложении — записи kit на всех устройствах).
 let snoozes: Snooze[] = [];
@@ -402,7 +404,7 @@ export const demo: Api = {
   onArchive: quiet,
   backgroundSet: async (change) => {
     const tray = change.tray ?? background.tray;
-    background = { notify: change.notify ?? background.notify, tray, autostart: tray === false ? false : (change.autostart ?? background.autostart) };
+    background = { notify: change.notify ?? background.notify, tray, autostart: tray === false ? false : (change.autostart ?? background.autostart), mode: change.mode ?? background.mode };
     return background;
   },
   boxFolders: async () =>

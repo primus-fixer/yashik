@@ -5917,6 +5917,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-yashik-mail"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+]
+
+[[package]]
 name = "tauri-runtime"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7294,9 +7304,11 @@ name = "yashik-app"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "jni",
  "kit-core",
  "kit-secure",
  "kit-tauri",
+ "ndk-context",
  "serde",
  "serde_json",
  "tauri",
@@ -7308,6 +7320,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tauri-plugin-yashik-mail",
  "tokio",
  "yashik-core",
 ]

@@ -350,7 +350,17 @@ const KEEP: &str = "mail.keep";
 
 /// Сколько хранить: month, half, year, all. По умолчанию — месяц.
 fn keep(state: &AppState) -> String {
-    state.store().ok().and_then(|st| st.meta(KEEP).ok().flatten()).filter(|k| ["month", "half", "year", "all"].contains(&k.as_str())).unwrap_or_else(|| "month".into())
+    state.store().map(|st| keep_in(&st)).unwrap_or_else(|_| "month".into())
+}
+
+fn keep_in(st: &yashik_core::Store) -> String {
+    st.meta(KEEP).ok().flatten().filter(|k| ["month", "half", "year", "all"].contains(&k.as_str())).unwrap_or_else(|| "month".into())
+}
+
+/// Как загружать письма — по настройке этого устройства; для проверки почты без окна (служба на Android).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn sync_options(st: &yashik_core::Store) -> Options {
+    options(&keep_in(st))
 }
 
 fn options(keep: &str) -> Options {
@@ -570,7 +580,12 @@ const LISTS: &str = "mail.lists";
 
 /// Рассылки — в своей папке и без уведомлений (так по умолчанию) или вместе с личными письмами во «Входящих».
 pub fn lists_apart(state: &AppState) -> bool {
-    state.store().ok().and_then(|st| st.meta(LISTS).ok().flatten()).is_none_or(|v| v != "inbox")
+    state.store().map(|st| lists_apart_in(&st)).unwrap_or(true)
+}
+
+/// То же по самой базе — для проверки почты без окна (служба на Android).
+pub(crate) fn lists_apart_in(st: &yashik_core::Store) -> bool {
+    st.meta(LISTS).ok().flatten().is_none_or(|v| v != "inbox")
 }
 
 #[tauri::command]
