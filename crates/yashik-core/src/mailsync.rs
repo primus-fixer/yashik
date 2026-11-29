@@ -107,6 +107,37 @@ pub(crate) async fn sync_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Sen
     Ok(stats)
 }
 
+/// Загрузить только «Входящие» ящика — когда сервер сообщил о новом письме (IMAP IDLE): быстрее, чем весь
+/// ящик. Ящик, который ещё ни разу не загружался, ждёт полной загрузки.
+pub async fn sync_inbox(store: &Mutex<Store>, account: &Account, opts: &Options, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<Stats, Error> {
+    let id = account::id_of(&account.email);
+    let Some(name) = with_db(store, |db| maildb::folder_with_role(db, &id, imap::Role::Inbox))? else {
+        return Ok(Stats::default());
+    };
+    let folder = Folder { name, title: "Входящие".into(), role: imap::Role::Inbox, selectable: true };
+    let client = imap::connect(&account.imap, imap::mozilla_roots()).await?;
+    let mut session = imap::login(client, account, &account.imap).await?;
+    let result = inbox_session(&mut session, store, account, &folder, opts, progress).await;
+    let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
+    result
+}
+
+pub(crate) async fn inbox_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+    store: &Mutex<Store>,
+    account: &Account,
+    folder: &Folder,
+    opts: &Options,
+    progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<Stats, Error> {
+    let id = account::id_of(&account.email);
+    let mut stats = Stats::default();
+    sync_folder(session, store, account, &id, folder, &mut stats, progress).await?;
+    with_db(store, |db| maildb::prune_threads(db).map(|_| ()))?;
+    stats.bodies = prefetch(session, store, account, &id, opts, progress).await?;
+    Ok(stats)
+}
+
 /// Загрузить заранее письма целиком — чтобы читать без сети и искать по тексту. Новые первыми, пачками.
 async fn prefetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<S>,
@@ -554,11 +585,21 @@ Sale!\r\n";
             session.append("INBOX", None, None, &letter.raw).await.unwrap();
             let fourth = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
             assert_eq!((fourth.new, fourth.bodies), (1, 1));
+            {
+                let st = store.lock().unwrap();
+                let bob_peer = crate::crypt::peer(&st, "bob@example.com").unwrap().0;
+                assert!(bob_peer.mutual);
+                let found = maildb::list(st.conn(), &Place::Role(Role::Inbox), "тюльпан", None, 10).unwrap().rows;
+                assert_eq!(found.iter().map(|r| (r.subject.as_str(), r.snippet.as_str())).collect::<Vec<_>>(), [("Пароль от сейфа", "Код: тюльпан")]);
+            }
+
+            // Сервер сообщил о новом письме (IDLE) — загружаются только «Входящие».
+            session.append("INBOX", None, None, b"From: x@example.com\r\nSubject: IDLE\r\nMessage-ID: <idle-1@example.com>\r\n\r\nnew\r\n").await.unwrap();
+            let inbox_folder = Folder { name: "INBOX".into(), title: "Входящие".into(), role: Role::Inbox, selectable: true };
+            let quick = inbox_session(&mut session, &store, &account, &inbox_folder, &all, &progress).await.unwrap();
+            assert_eq!((quick.new, quick.bodies), (1, 1));
             let st = store.lock().unwrap();
-            let bob_peer = crate::crypt::peer(&st, "bob@example.com").unwrap().0;
-            assert!(bob_peer.mutual);
-            let found = maildb::list(st.conn(), &Place::Role(Role::Inbox), "тюльпан", None, 10).unwrap().rows;
-            assert_eq!(found.iter().map(|r| (r.subject.as_str(), r.snippet.as_str())).collect::<Vec<_>>(), [("Пароль от сейфа", "Код: тюльпан")]);
+            assert_eq!(maildb::list(st.conn(), &Place::Role(Role::Inbox), "", None, 1).unwrap().rows[0].subject, "IDLE");
             let _ = id;
         });
         drop(store);

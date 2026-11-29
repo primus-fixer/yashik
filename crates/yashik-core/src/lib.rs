@@ -15,6 +15,7 @@ pub mod account;
 pub mod archive;
 pub mod autoconfig;
 /// IMAP: вход в ящик и его папки.
+pub mod idle;
 pub mod imap;
 /// Новое письмо, ответ, пересылка, черновик и отправка.
 pub mod compose;
