@@ -254,7 +254,7 @@ pub fn start(app: AppHandle) {
             }
             let mail = app.state::<Mail>();
             // Проснуться к ближайшему сроку («отложить», «отправить позже»), но не реже, чем раз в 5 минут.
-            let soon = app.state::<AppState>().store().ok().and_then(|st| later::next_wake(&st));
+            let soon = app.state::<AppState>().store_bg().ok().and_then(|st| later::next_wake(&st));
             let every = EVERY.as_secs() as i64;
             let wait = soon.map_or(every, |t| (t - now()).clamp(1, every));
             next = tokio::select! {
@@ -272,7 +272,7 @@ async fn run_inbox(app: &AppHandle) {
     let mail = app.state::<Mail>();
     let ids: Vec<String> = std::mem::take(&mut *mail.inbox.lock().unwrap_or_else(|e| e.into_inner()));
     let state = app.state::<AppState>();
-    let Ok(accounts) = state.store().map(|st| st.list::<Account>(account::KIND).unwrap_or_default()) else { return };
+    let Ok(accounts) = state.store_bg().map(|st| st.list::<Account>(account::KIND).unwrap_or_default()) else { return };
     let opts = options(&keep(&state));
     let store = state.store.clone();
     let mut new = 0;
@@ -296,7 +296,7 @@ fn idle_start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut running: HashMap<String, (Account, tauri::async_runtime::JoinHandle<()>)> = HashMap::new();
         loop {
-            let accounts: Option<Vec<Account>> = app.state::<AppState>().store().ok().map(|st| st.list(account::KIND).unwrap_or_default());
+            let accounts: Option<Vec<Account>> = app.state::<AppState>().store_bg().ok().map(|st| st.list(account::KIND).unwrap_or_default());
             if let Some(accounts) = accounts {
                 running.retain(|id, (was, handle)| {
                     let keep = accounts.iter().any(|a| account::id_of(&a.email) == *id && a == was);
@@ -350,7 +350,7 @@ const KEEP: &str = "mail.keep";
 
 /// Сколько хранить: month, half, year, all. По умолчанию — месяц.
 fn keep(state: &AppState) -> String {
-    state.store().map(|st| keep_in(&st)).unwrap_or_else(|_| "month".into())
+    state.store_bg().map(|st| keep_in(&st)).unwrap_or_else(|_| "month".into())
 }
 
 fn keep_in(st: &yashik_core::Store) -> String {
@@ -382,7 +382,8 @@ fn now() -> i64 {
 async fn run(app: &AppHandle, full: bool) -> bool {
     let state = app.state::<AppState>();
     let accounts: Vec<Account> = {
-        let Ok(mut st) = state.store() else { return false };
+        // Почта проверяется и пока «Ящик» заблокирован PIN-кодом: уведомления тогда без отправителя и темы.
+        let Ok(mut st) = state.store_bg() else { return false };
         let accounts: Vec<Account> = st.list(account::KIND).unwrap_or_default();
         // Ящик отключили на другом устройстве — его письма здесь больше не нужны.
         let keep: Vec<String> = accounts.iter().map(|a| account::id_of(&a.email)).collect();
@@ -397,11 +398,11 @@ async fn run(app: &AppHandle, full: bool) -> bool {
     let mail = app.state::<Mail>();
     let store = state.store.clone();
     // Срок наступил — дела в очередь; вернувшееся письмо сразу видно: загрузка писем после очереди.
-    let due = state.store().ok().map(|mut st| later::due(&mut st, now()).unwrap_or(0)).unwrap_or(0);
+    let due = state.store_bg().ok().map(|mut st| later::due(&mut st, now()).unwrap_or(0)).unwrap_or(0);
     let full = full || due > 0;
-    let waiting = || state.store().ok().and_then(|st| queue::waiting(st.conn()).ok()).unwrap_or_default();
+    let waiting = || state.store_bg().ok().and_then(|st| queue::waiting(st.conn()).ok()).unwrap_or_default();
     // Очередь — у ящиков, где в ней что-то есть.
-    let busy: Vec<String> = state.store().ok().and_then(|st| queue::accounts(st.conn()).ok()).unwrap_or_default();
+    let busy: Vec<String> = state.store_bg().ok().and_then(|st| queue::accounts(st.conn()).ok()).unwrap_or_default();
     let mut refused = Vec::new();
     for a in accounts.iter().filter(|a| busy.contains(&account::id_of(&a.email))) {
         if let Ok(ran) = queue::run_account(&store, a).await {

@@ -70,11 +70,12 @@ object Notifier {
                 .setContentTitle(name(context))
                 .setContentText("Новое письмо")
                 .build()
-            val n = NotificationCompat.Builder(context, CHANNEL_MAIL)
+            val builder = NotificationCompat.Builder(context, CHANNEL_MAIL)
                 .setSmallIcon(R.drawable.yashik_mail_notify)
                 .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            // «Ящик» заблокирован PIN-кодом — текста нет: только «Новое письмо».
+            if (body.isNotEmpty()) builder.setContentText(body).setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            val n = builder
                 .setCategory(NotificationCompat.CATEGORY_EMAIL)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(public)

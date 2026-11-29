@@ -44,9 +44,10 @@ pub(crate) fn front_recent(st: &Store) -> bool {
 
 /// Что сказать о новых письмах во «Входящих»: заголовок и текст уведомления — или ничего. Уведомлённые
 /// запоминаются, о письмах, пришедших до установки, — молчим; рассылки (если они отдельно) — без
-/// уведомлений. `quiet` — сейчас не уведомлять (окно на виду), но запомнить. Общая для окна и для службы
+/// уведомлений. `quiet` — сейчас не уведомлять (окно на виду), но запомнить; `private` — «Ящик»
+/// заблокирован PIN-кодом: только «Новое письмо», без отправителя и темы. Общая для окна и для службы
 /// на Android: одна отметка в базе — и одно уведомление на письмо, кто бы его ни заметил первым.
-pub(crate) fn notice(st: &Store, quiet: bool) -> Option<(String, String)> {
+pub(crate) fn notice(st: &Store, quiet: bool, private: bool) -> Option<(String, String)> {
     let now = yashik_core::mailsync::now();
     let apart = crate::mail::lists_apart_in(st);
     let last: Option<i64> = st.meta(NOTIFIED).ok().flatten().and_then(|v| v.parse().ok());
@@ -61,6 +62,10 @@ pub(crate) fn notice(st: &Store, quiet: bool) -> Option<(String, String)> {
     }
     if fresh.is_empty() || quiet || st.meta(NOTIFY).ok().flatten().as_deref() == Some("off") {
         return None;
+    }
+    if private {
+        let title = if total == 1 { "Новое письмо".to_string() } else { format!("{total} {}", letters(total)) };
+        return Some((title, String::new()));
     }
     Some(if total == 1 {
         (fresh[0].who.clone(), if fresh[0].subject.is_empty() { "(без темы)".to_string() } else { fresh[0].subject.clone() })
@@ -97,19 +102,22 @@ pub fn keep_running(app: &AppHandle) -> bool {
 pub fn after_sync(app: &AppHandle) {
     let state = app.state::<AppState>();
     let front = FRONT.load(Ordering::Relaxed) && visible(app);
+    // Заблокировано PIN-кодом — почта проверяется, но в уведомлении ни отправителя, ни темы.
+    let private = state.guard.locked();
     let (notice, unread) = {
-        let Ok(st) = state.store() else { return };
+        let Ok(st) = state.store_bg() else { return };
         if front {
             let _ = st.set_meta(FRONT_AT, &yashik_core::mailsync::now().to_string());
         }
         // Рассылки отдельно — о них не уведомлять и в непрочитанных не считать.
         let apart = crate::mail::lists_apart_in(&st);
         let unread = maildb::unread(st.conn(), apart).unwrap_or_default().into_iter().find(|(r, _)| r == "inbox").map_or(0, |(_, n)| n);
-        (notice(&st, front), unread)
+        (notice(&st, front, private), unread)
     };
     tooltip(app, unread);
     if let Some((title, body)) = notice {
-        let _ = app.notification().builder().title(title).body(body).show();
+        let n = app.notification().builder().title(title);
+        let _ = if body.is_empty() { n.show() } else { n.body(body).show() };
     }
 }
 
@@ -286,7 +294,43 @@ pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option
 
 #[cfg(test)]
 mod tests {
-    use super::letters;
+    use super::{letters, notice, NOTIFIED, NOTIFY};
+    use yashik_core::imap::{Folder, Role};
+    use yashik_core::maildb::{self, Header};
+
+    #[test]
+    fn notices_once_privately_when_locked_and_quietly_in_front() {
+        let dir = std::env::temp_dir().join(format!("yashik-notice-{}", yashik_core::new_id().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = yashik_core::open(&dir.join("t.db"), &[7u8; 32], "aaaa").unwrap();
+        maildb::save_folders(st.conn_mut(), "a", &[Folder { name: "INBOX".into(), title: "Входящие".into(), role: Role::Inbox, selectable: true }]).unwrap();
+        let letter = |uid: u32, date: i64, subject: &str, from: &str| Header { uid, date, subject: subject.into(), from_name: from.into(), from_addr: "x@example.com".into(), ..Default::default() };
+
+        // Первый раз — только запомнить: о письмах до установки не уведомлять.
+        assert_eq!(notice(&st, false, false), None);
+        st.set_meta(NOTIFIED, "100").unwrap();
+
+        // Заблокировано PIN-кодом — без отправителя и темы; второй раз о том же письме — ничего.
+        maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(1, 200, "Отчёт", "Андрей")]).unwrap();
+        assert_eq!(notice(&st, false, true), Some(("Новое письмо".to_string(), String::new())));
+        assert_eq!(notice(&st, false, false), None);
+
+        // Открыто — от кого и тема; несколько писем — сколько и от кого.
+        maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(2, 300, "Встреча", "Юлия")]).unwrap();
+        assert_eq!(notice(&st, false, false), Some(("Юлия".to_string(), "Встреча".to_string())));
+        maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(3, 400, "а", "Борис"), letter(4, 500, "б", "Сергей")]).unwrap();
+        assert_eq!(notice(&st, false, true), Some(("2 новых письма".to_string(), String::new())));
+
+        // Окно на виду — молчим, но запоминаем; уведомления выключены — тоже молчим.
+        maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(5, 600, "в", "Ольга")]).unwrap();
+        assert_eq!(notice(&st, true, false), None);
+        assert_eq!(notice(&st, false, false), None, "уже запомнено");
+        st.set_meta(NOTIFY, "off").unwrap();
+        maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(6, 700, "г", "Пётр")]).unwrap();
+        assert_eq!(notice(&st, false, false), None);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn how_many_new_letters() {
