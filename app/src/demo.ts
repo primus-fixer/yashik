@@ -484,6 +484,10 @@ export const demo: Api = {
   },
   attachmentSave: async () => 'Загрузки/отчёт.pdf',
   letterDelete: async () => undefined,
+  attachmentOpen: async () => {
+    throw 'В демо вложения не открываются — в приложении откроется программа компьютера.';
+  },
+  letterSave: async () => 'Загрузки/Письмо.eml (демо)',
   letterFlag: async (_id, flag, on) => ({ seen: true, flagged: flag === 'flagged' ? on : false, answered: false }),
   composeNew: async () => {
     const d = blank();

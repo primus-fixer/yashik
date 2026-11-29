@@ -74,8 +74,28 @@ fn people(list: Option<&Address>) -> Vec<Person> {
     .unwrap_or_default()
 }
 
+/// Имя человека или файла для показа: пробелы — по одному, без знаков, меняющих направление текста. Ими
+/// подделывают имена: «счёт\u{202E}fdp.exe» выглядит как «счётexe.pdf».
 fn clean(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let plain: String = s.chars().filter(|c| !BIDI.contains(c)).collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const BIDI: [char; 12] = ['\u{200E}', '\u{200F}', '\u{061C}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'];
+
+/// Расширения файлов, которые при открытии запускают программу (или сценарий): такие вложения «Ящик» только
+/// сохраняет — открыть их можно самому, если доверяете отправителю.
+const RUNS_CODE: [&str; 52] = [
+    "exe", "com", "scr", "pif", "bat", "cmd", "msi", "msp", "mst", "msix", "msixbundle", "appx", "appxbundle", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc",
+    "hta", "cpl", "lnk", "url", "scf", "inf", "reg", "chm", "msc", "jar", "dll", "sys", "ocx", "gadget", "application", "appref-ms", "iso", "img", "vhd", "vhdx", "xll", "sh",
+    "bash", "run", "bin", "command", "desktop", "appimage", "apk",
+];
+
+/// Запускает ли файл программу при открытии — по последнему расширению («отчёт.pdf.exe» — да).
+pub fn runs_code(name: &str) -> bool {
+    let name = clean(name);
+    let name = name.trim().trim_end_matches(['.', ' ']);
+    name.rsplit_once('.').is_some_and(|(_, ext)| RUNS_CODE.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// Разобрать письмо целиком. `images` — показывать ли внешние картинки.
@@ -321,6 +341,18 @@ JVBERi0xLjQK\r\n\
         assert_eq!(l.subject, "Отчёт");
         assert_eq!(l.text, "Привет!");
         assert!(l.html.is_none() && !l.images_blocked && l.attachments.is_empty());
+    }
+
+    #[test]
+    fn names_lose_direction_marks_and_programs_are_spotted() {
+        assert_eq!(clean("счёт\u{202E}fdp.exe"), "счётfdp.exe");
+        assert_eq!(clean("  Юлия \u{200F} Петрова "), "Юлия Петрова");
+        for name in ["setup.exe", "Отчёт.pdf.EXE", "run.bat", "a.js", "x.lnk", "счёт\u{202E}fdp.exe", "trailing.exe.", "disk.iso", "script.PS1"] {
+            assert!(runs_code(name), "{name}");
+        }
+        for name in ["отчёт.pdf", "таблица.xlsx", "фото.jpg", "архив.zip", "письмо.eml", "exe", "без расширения", "notes.txt", "macro.docm"] {
+            assert!(!runs_code(name), "{name}");
+        }
     }
 
     fn raw_with(subject: &[u8], from_name: &[u8], content_type: &str) -> Vec<u8> {

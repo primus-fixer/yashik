@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, message, type Filter, type LetterAction, type MailStatus, type MessageRow, type Plans, type ServerFound } from '../api';
 import MovePicker from './MovePicker';
+import { useKeys } from '../keys';
 import { folder, roleLabel, type FolderId } from '../folders';
 import { Header, Icon } from '../ui';
 import { whenText } from './When';
@@ -113,6 +114,7 @@ function Row({ r, onOpen, showPlace, plan, apart, selected, selecting, onSelect 
       type="button"
       className={`mail-row${r.flags.seen ? '' : ' unread'}${onSelect ? ' checkable' : ''}${selected ? ' selected' : ''}${selecting ? ' selecting' : ''}`}
       aria-pressed={selecting ? !!selected : undefined}
+      data-id={r.id}
       onClick={() => {
         if (pressed.current) return void (pressed.current = false);
         if (selecting && onSelect) onSelect();
@@ -319,10 +321,11 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
   const selAccounts = [...new Set(selRows.map((r) => r.account))];
   // Папка, где лежат все выбранные письма (если одна), — её «В папку…» не предлагает.
   const selFolder = selRows.length && selRows.every((r) => r.folder === selRows[0].folder) ? selRows[0].folder : undefined;
-  const doAct = (action: LetterAction, done: (n: number) => string, folder?: string) => {
+  const doActOn = (ids: number[], action: LetterAction, done: (n: number) => string, folder?: string) => {
+    if (!ids.length || acting) return;
     setActing(true);
     api
-      .lettersAct(selected, grouped ? place : null, action, folder)
+      .lettersAct(ids, grouped ? place : null, action, folder)
       .then((n) => {
         toast(done(n));
         setSelected([]);
@@ -333,6 +336,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       .catch((e) => toast(message(e)))
       .finally(() => setActing(false));
   };
+  const doAct = (action: LetterAction, done: (n: number) => string, folder?: string) => doActOn(selected, action, done, folder);
   const letters = (n: number) => count(n, 'письмо', 'письма', 'писем');
   const unreadHere = !searching && !filtered && (rows ?? []).some((r) => !r.flags.seen);
   const readAll = () =>
@@ -344,6 +348,73 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       },
       (e) => toast(message(e)),
     );
+  // Клавиши списка на компьютере: ходить по письмам, открыть, выбрать и действия — с выбранными, а если ничего
+  // не выбрано — с письмом, на котором стоят. После действия фокус остаётся на том же месте списка.
+  const refocus = useRef<number | null>(null);
+  const rowEls = () => [...document.querySelectorAll<HTMLElement>('.mail-row[data-id]')];
+  const current = () => (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('.mail-row[data-id]') ?? null;
+  const step = (delta: number) => {
+    const all = rowEls();
+    if (!all.length) return false;
+    const at = all.indexOf(current() as HTMLElement);
+    const next = at < 0 ? (delta > 0 ? 0 : all.length - 1) : Math.min(all.length - 1, Math.max(0, at + delta));
+    all[next].focus();
+    all[next].scrollIntoView({ block: 'nearest' });
+  };
+  const targets = () => {
+    if (selected.length) return selected;
+    const el = current();
+    if (!el) return [];
+    refocus.current = rowEls().indexOf(el);
+    return [Number(el.dataset.id)];
+  };
+  const keyAct = (action: LetterAction, done: (n: number) => string) => doActOn(targets(), action, done);
+  useKeys(
+    {
+      ArrowDown: () => step(1),
+      KeyJ: () => step(1),
+      ArrowUp: () => step(-1),
+      KeyK: () => step(-1),
+      KeyO: () => void current()?.click(),
+      KeyX: () => {
+        const el = current();
+        if (!el) return false;
+        toggleSel(Number(el.dataset.id));
+      },
+      'Shift+KeyI': () => keyAct('read', (n) => (n ? `Прочитано: ${letters(n)}` : 'Уже прочитаны')),
+      'Shift+KeyU': () => keyAct('unread', (n) => (n ? `Не прочитано: ${letters(n)}` : 'Уже не прочитаны')),
+      KeyS: () => {
+        const ids = targets();
+        const all = (rows ?? []).filter((r) => ids.includes(r.id));
+        const off = all.length > 0 && all.every((r) => r.flags.flagged);
+        doActOn(ids, off ? 'unflag' : 'flag', (n) => (off ? `Не важное: ${letters(n)}` : n ? `Важное: ${letters(n)}` : 'Уже важные'));
+      },
+      KeyV: () => {
+        if (f.role === 'drafts') return false;
+        const ids = targets();
+        if (!ids.length) return false;
+        if (!selected.length) setSelected(ids);
+        setMovingSel(true);
+      },
+      'Shift+Digit1': () => {
+        if (['drafts', 'sent', 'trash'].includes(f.role)) return false;
+        if (f.role === 'junk') keyAct('notspam', (n) => `Во «Входящие»: ${letters(n)}`);
+        else keyAct('spam', (n) => `В «Спам»: ${letters(n)}`);
+      },
+      Delete: () => keyAct('delete', (n) => `Удалено: ${letters(n)}`),
+      'Shift+Digit3': () => keyAct('delete', (n) => `Удалено: ${letters(n)}`),
+      Slash: () => input.current?.focus(),
+    },
+    !!rows && !acting,
+  );
+  useEffect(() => {
+    if (refocus.current === null || !rows) return;
+    const all = rowEls();
+    const el = all[Math.min(refocus.current, all.length - 1)];
+    refocus.current = null;
+    el?.focus();
+  }, [rows]);
+
   // Строка «Рассылки» — первой в списке «Входящих», пока не ищут и не фильтруют.
   const bundleRow =
     bundle && !searching && !filtered && onFolder ? (
@@ -372,7 +443,16 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
             aria-label="Поиск по почте"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === 'Escape' && setQuery('')}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setQuery('');
+              else if (e.key === 'ArrowDown') {
+                const first = document.querySelector<HTMLElement>('.mail-row[data-id]');
+                if (first) {
+                  e.preventDefault();
+                  first.focus();
+                }
+              }
+            }}
             onFocus={() => setFocused(true)}
             onBlur={() => window.setTimeout(() => setFocused(false), 200)}
           />

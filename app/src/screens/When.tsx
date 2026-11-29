@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 /** Время по-русски: «сегодня в 18:00», «завтра в 09:00», «1 декабря в 09:00». */
 export function whenText(ts: number): string {
@@ -46,6 +46,12 @@ const local = (ts: number) => {
 export default function When({ title, onPick, onCancel, busy }: { title: string; onPick: (ts: number) => void; onCancel: () => void; busy?: boolean }) {
   const list = presets();
   const [custom, setCustom] = useState(local(list[0][1]));
+  // Esc — как «Отмена».
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && !busy && onCancel();
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [busy, onCancel]);
   const customTs = Math.floor(new Date(custom).getTime() / 1000);
   return (
     <div className="paircard stack-s when" role="group" aria-label={title}>
