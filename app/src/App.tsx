@@ -296,6 +296,7 @@ export default function App() {
         onSynced={() => setSynced((n) => n + 1)}
         synced={synced}
         onAccounts={() => setAccountsRev((n) => n + 1)}
+        accounts={accounts}
         apart={apart}
         onApart={changeApart}
       />

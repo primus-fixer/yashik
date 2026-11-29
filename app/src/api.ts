@@ -42,6 +42,8 @@ export type MessageRow = {
   message_id: string | null;
   /** Рассылка: её имя; у личных писем — null. */
   list: string | null;
+  /** Письмо зашифровано. */
+  encrypted: boolean;
 };
 
 /** Отложенное письмо: вернётся в back_to в until (секунды Unix). */
@@ -121,6 +123,7 @@ export type LetterView = {
   attachments: { index: number; name: string; mime: string; size: number }[];
   /** Письмо рассылки: её имя и как отписаться (one_click — одним запросом, mail — письмом на to, web — на её странице). */
   list: { name: string; way: 'one_click' | 'mail' | 'web' | null; to: string | null; unsubscribed: number | null } | null;
+  seal: Seal;
 };
 
 /** Итог отписки: рассылка приняла запрос; ушло письмо (queued — уйдёт, когда появится связь); открыта её страница. */
@@ -139,6 +142,20 @@ export type Draft = {
   forward: number | null;
   answers: number | null;
   replaces: number | null;
+  /** Зашифровать (у всех получателей должны быть ключи). */
+  encrypt?: boolean;
+};
+
+/** Подпись письма: верна (ключом с этим отпечатком), проверить нечем, не сходится. */
+export type SignatureCheck = { kind: 'valid'; fingerprint: string } | { kind: 'unknown' } | { kind: 'bad' };
+/** Зашифровано ли письмо, подписано ли, почему не расшифровалось. */
+export type Seal = { encrypted: boolean; signature: SignatureCheck | null; error: string | null };
+/** Можно ли зашифровать письмо этим получателям. */
+export type KeysView = { own: boolean; missing: string[]; mutual: boolean };
+/** Настройки шифрования: ключи ящиков и собеседников. */
+export type CryptStatus = {
+  boxes: { account: string; email: string; key: { fingerprint: string; created: number } | null }[];
+  peers: { addr: string; fingerprint: string; mutual: boolean; at: number }[];
 };
 
 /** Загрузка писем — приходит и событием «mail». */
@@ -226,6 +243,16 @@ const real = {
   composeSend: (draft: Draft) => call<{ queued: boolean }>('compose_send', { draft }),
   composeSave: (draft: Draft) => call<void>('compose_save', { draft }),
   contacts: (prefix: string) => call<Person[]>('contacts', { prefix }),
+  // Шифрование: ключи получателей письма, свои ключи ящиков, ключи собеседников.
+  composeKeys: (account: string, to: string, cc: string, bcc: string) => call<KeysView>('compose_keys', { account, to, cc, bcc }),
+  cryptStatus: () => call<CryptStatus>('crypt_status'),
+  cryptGenerate: (account: string) => call<void>('crypt_generate', { account }),
+  cryptImport: (account: string, path: string | null, text: string | null, password: string) => call<void>('crypt_import', { account, path, text, password }),
+  cryptPick: () => call<string | null>('crypt_pick'),
+  /** secret — закрытый ключ (только с паролем); иначе открытый. Возвращает путь к файлу. */
+  cryptExport: (account: string, secret: boolean, password: string) => call<string>('crypt_export', { account, secret, password }),
+  cryptDelete: (account: string) => call<void>('crypt_delete', { account }),
+  cryptForget: (addr: string) => call<void>('crypt_forget', { addr }),
 };
 
 export type Api = typeof real;

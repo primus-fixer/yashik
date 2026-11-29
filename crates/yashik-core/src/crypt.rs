@@ -605,13 +605,13 @@ mod tests {
         let armored = encrypt("Секретная встреча в пятницу".as_bytes(), &lock).unwrap();
         assert!(armored.contains("-----BEGIN PGP MESSAGE-----"));
         let alice_cert = alice.to_public_key();
-        let (plain, sig) = decrypt(armored.as_bytes(), &[bob.clone()], Some(&alice_cert)).unwrap();
+        let (plain, sig) = decrypt(armored.as_bytes(), std::slice::from_ref(&bob), Some(&alice_cert)).unwrap();
         assert_eq!(String::from_utf8(plain).unwrap(), "Секретная встреча в пятницу");
         assert_eq!(sig, Some(Signature::Valid { fingerprint: alice_rec.fingerprint.clone() }));
-        assert!(decrypt(armored.as_bytes(), &[alice.clone()], None).is_ok());
-        assert_eq!(decrypt(armored.as_bytes(), &[bob.clone()], None).unwrap().1, Some(Signature::Unknown));
-        assert_eq!(decrypt(armored.as_bytes(), &[bob.clone()], Some(&carol.to_public_key())).unwrap().1, Some(Signature::Bad));
-        assert!(decrypt(armored.as_bytes(), &[carol.clone()], None).unwrap_err().contains("нет ключа"));
+        assert!(decrypt(armored.as_bytes(), std::slice::from_ref(&alice), None).is_ok());
+        assert_eq!(decrypt(armored.as_bytes(), std::slice::from_ref(&bob), None).unwrap().1, Some(Signature::Unknown));
+        assert_eq!(decrypt(armored.as_bytes(), std::slice::from_ref(&bob), Some(&carol.to_public_key())).unwrap().1, Some(Signature::Bad));
+        assert!(decrypt(armored.as_bytes(), std::slice::from_ref(&carol), None).unwrap_err().contains("нет ключа"));
         // Скрытая копия — анонимный получатель: Кэрол читает, номера её ключа в письме нет.
         let hidden = encrypt(b"bcc", &Lock { to: vec![], hidden: vec![carol.to_public_key()], signer: alice.clone() }).unwrap();
         assert_eq!(decrypt(hidden.as_bytes(), &[carol], None).unwrap().0, b"bcc");
@@ -678,7 +678,7 @@ mod tests {
         assert!(is_encrypted(&sent.raw));
         // Боб открывает: тема и вложение — изнутри, подпись Алисы проверена.
         let alice_cert = alice.to_public_key();
-        let opened = open(&sent.raw, &[bob.clone()], &|addr| (addr == "alice@example.com").then(|| alice_cert.clone()));
+        let opened = open(&sent.raw, std::slice::from_ref(&bob), &|addr| (addr == "alice@example.com").then(|| alice_cert.clone()));
         assert_eq!(opened.seal, Seal { encrypted: true, signature: Some(Signature::Valid { fingerprint: format!("{:X}", alice.primary_key.fingerprint()) }), error: None });
         let letter = crate::letter::parse(&opened.raw, false);
         assert_eq!(letter.subject, "Тайный план");
@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(letter.attachments.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["план.txt"]);
         // Своя копия (со скрытой копией снаружи) — читается своим ключом; поиск видит текст и тему.
         assert_eq!(crate::letter::parse(&copy, false).bcc.iter().map(|p| p.addr.as_str()).collect::<Vec<_>>(), ["carol@example.com"]);
-        let ix = index(&copy, &[alice.clone()]);
+        let ix = index(&copy, std::slice::from_ref(&alice));
         assert!(ix.text.contains("фонтана") && ix.encrypted);
         assert_eq!((ix.subject.as_deref(), ix.attachments), (Some("Тайный план"), Some(true)));
         assert_eq!(index(&copy, &[]), crate::maildb::Indexed { encrypted: true, ..Default::default() });

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, message, type LetterView, type Person, type Plans, type ThreadLetter } from '../api';
 import { FOLDERS } from '../folders';
 import ListBand from './ListBand';
+import SealBand from './SealBand';
 import { Header, Icon } from '../ui';
 import When, { whenText } from './When';
 
@@ -206,6 +207,8 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
               )}
             </div>
           </div>
+
+          <SealBand seal={l.seal} />
 
           {l.list && <ListBand id={id} account={l.account} list={l.list} toast={toast} onDone={(at) => l.list && setL({ ...l, list: { ...l.list, unsubscribed: at } })} />}
 

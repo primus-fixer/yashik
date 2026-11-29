@@ -522,23 +522,24 @@ Sale!\r\n";
             session.append("INBOX", None, None, NEWSLETTER).await.unwrap();
             let third = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
             assert_eq!(third.new, 1);
-            let st = store.lock().unwrap();
-            let lists = |only: Option<bool>| {
-                let f = maildb::Filter { lists: only, ..Default::default() };
-                maildb::list_filtered(st.conn(), &Place::Role(Role::Inbox), "", &f, None, 50).unwrap().rows
-            };
-            let news = lists(Some(true));
-            assert_eq!(news.iter().map(|r| (r.subject.as_str(), r.list.as_deref())).collect::<Vec<_>>(), [("Скидки недели", Some("Ozon news"))]);
-            assert!(lists(Some(false)).iter().all(|r| r.list.is_none() && r.subject != "Скидки недели"));
-            assert_eq!(lists(None).len(), lists(Some(false)).len() + 1);
-            let stored = maildb::stored(st.conn(), news[0].id).unwrap().unwrap();
-            assert_eq!(stored.unsubscribe.as_deref(), Some("<mailto:unsub@news.example?subject=unsubscribe>, <https://news.example/u?id=42>"));
-            assert!(stored.one_click);
-            let unread = |apart: bool| maildb::unread(st.conn(), apart).unwrap().into_iter().collect::<std::collections::HashMap<String, u32>>();
-            assert_eq!(unread(true).get("newsletters"), Some(&1));
-            assert_eq!(unread(true)["inbox"] + 1, unread(false)["inbox"]);
-            assert_eq!(unread(false).get("newsletters"), None);
-            drop(st);
+            {
+                let st = store.lock().unwrap();
+                let lists = |only: Option<bool>| {
+                    let f = maildb::Filter { lists: only, ..Default::default() };
+                    maildb::list_filtered(st.conn(), &Place::Role(Role::Inbox), "", &f, None, 50).unwrap().rows
+                };
+                let news = lists(Some(true));
+                assert_eq!(news.iter().map(|r| (r.subject.as_str(), r.list.as_deref())).collect::<Vec<_>>(), [("Скидки недели", Some("Ozon news"))]);
+                assert!(lists(Some(false)).iter().all(|r| r.list.is_none() && r.subject != "Скидки недели"));
+                assert_eq!(lists(None).len(), lists(Some(false)).len() + 1);
+                let stored = maildb::stored(st.conn(), news[0].id).unwrap().unwrap();
+                assert_eq!(stored.unsubscribe.as_deref(), Some("<mailto:unsub@news.example?subject=unsubscribe>, <https://news.example/u?id=42>"));
+                assert!(stored.one_click);
+                let unread = |apart: bool| maildb::unread(st.conn(), apart).unwrap().into_iter().collect::<std::collections::HashMap<String, u32>>();
+                assert_eq!(unread(true).get("newsletters"), Some(&1));
+                assert_eq!(unread(true)["inbox"] + 1, unread(false)["inbox"]);
+                assert_eq!(unread(false).get("newsletters"), None);
+            }
 
             // Шифрование: у ящика свой ключ; Боб присылает письмо с Autocrypt — его ключ запоминается; его
             // зашифрованное письмо загружается целиком и расшифровывается для поиска: тема — настоящая.

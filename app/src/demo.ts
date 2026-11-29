@@ -59,6 +59,22 @@ let keep: Keep = 'month';
 let listsApart = true;
 const unsubscribed: Record<string, number> = {};
 
+// Шифрование: свои ключи ящиков и ключи собеседников (в приложении — записи kit на всех устройствах).
+const demoFingerprint = () =>
+  Array.from({ length: 10 }, () =>
+    Math.floor(Math.random() * 0xffff)
+      .toString(16)
+      .toUpperCase()
+      .padStart(4, '0'),
+  ).join(' ');
+const ownKeys: Record<string, { fingerprint: string; created: number }> = {};
+let peers = [
+  { addr: 'boris@example.com', fingerprint: '3F2A 91C4 7D10 BB82 0E5C  44A9 D2F1 6C3E 8A07 5B19', mutual: true, at: Math.floor(Date.now() / 1000) - 8 * 3600 },
+  { addr: 'shchukin@example.com', fingerprint: '9C41 0D7E A2B3 55F8 61C0  7E22 B9D4 03AF 1E6B C870', mutual: false, at: Math.floor(Date.now() / 1000) - 40 * 86400 },
+];
+// Письма-образцы, которые пришли зашифрованными.
+const SEALED = new Set(['Договор: правки']);
+
 // Коннектор для Claude (в демо — как на компьютере, с примером обращений).
 let claudeOn = false;
 let claudeWrite = false;
@@ -89,6 +105,7 @@ const SAMPLE: [string, string, string, number, boolean, boolean, string, number,
   ['inbox', 'Андрей Щукин', 'Re: Отчёт за ноябрь', 0.1, false, true, 'Добрый день! Во вложении — отчёт за ноябрь. Итоги — в таблице.', 3, null],
   ['inbox', 'Ozon', 'Скидки недели: до −70% на технику', 1, false, false, 'Только до воскресенья — смартфоны, ноутбуки и наушники.', 1, 'Ozon'],
   ['inbox', 'Юлия Петрова', 'Встреча в пятницу переносится', 3, false, false, 'Коллеги, встреча переносится на 15:00, ссылка та же.', 1, null],
+  ['inbox', 'Борис Соколов', 'Договор: правки', 8, false, true, 'Посмотри правки во вложении — пока только между нами.', 1, null],
   ['inbox', 'Хабр', 'Лучшее за неделю', 20, false, false, 'Как устроена почта изнутри, Rust для начинающих и ещё 8 статей.', 1, 'Хабр Дайджест'],
   ['inbox', 'Яндекс 360', 'Безопасность аккаунта: новый вход', 26, true, false, 'В ваш аккаунт выполнен вход с нового устройства.', 1, null],
   ['inbox', 'Ozon', 'Ваш заказ доставлен', 50, true, false, '', 1, null],
@@ -116,6 +133,7 @@ const sample = (): MessageRow[] =>
         place: role,
         message_id: `demo-${i + 1}@example.com`,
         list,
+        encrypted: SEALED.has(subject),
       }))
       // Отложенное пропадает из своей папки и лежит в «Отложенных».
       .filter((r) => !snoozes.some((z) => z.message_id === r.message_id))
@@ -262,7 +280,7 @@ export const demo: Api = {
   // На «сервере» демо — одно старое письмо, которого целиком на устройстве нет.
   messagesServer: async (_place, query) => {
     if (!accounts.length || !/отч|счёт|счет|report/i.test(query)) return { rows: [], failed: [] };
-    const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox', message_id: 'demo-900@example.com', list: null };
+    const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox', message_id: 'demo-900@example.com', list: null, encrypted: false };
     return { rows: [old], failed: [] };
   },
   unread: async () => {
@@ -322,6 +340,7 @@ export const demo: Api = {
       html,
       images_blocked: id === 1 && !images,
       attachments: r.attachments ? [{ index: 0, name: 'отчёт.pdf', mime: 'application/pdf', size: 184_320 }] : [],
+      seal: SEALED.has(r.subject) ? { encrypted: true, signature: { kind: 'valid', fingerprint: peers[0].fingerprint.replace(/\s/g, '') }, error: null } : { encrypted: false, signature: null, error: null },
       list: 'list' in r && r.list ? { name: r.list, way: r.list.startsWith('Хабр') ? 'mail' : 'one_click', to: r.list.startsWith('Хабр') ? 'unsubscribe@habr.example' : null, unsubscribed: unsubscribed[r.list] ?? null } : null,
     };
     return letter;
@@ -379,6 +398,37 @@ export const demo: Api = {
         ]
       : [],
   letterLink: async () => undefined,
+  composeKeys: async (account, to, cc, bcc) => {
+    const addrs = [to, cc, bcc]
+      .join(',')
+      .split(/[,;]/)
+      .map((x) => (x.match(/<([^>]+)>/)?.[1] ?? x).trim().toLowerCase())
+      .filter((x) => x.includes('@'));
+    const known = addrs.filter((a) => peers.some((p) => p.addr === a));
+    return { own: !!ownKeys[account], missing: addrs.filter((a) => !known.includes(a)), mutual: addrs.length > 0 && known.length === addrs.length && known.every((a) => peers.find((p) => p.addr === a)?.mutual) };
+  },
+  cryptStatus: async () => ({ boxes: accounts.map((a) => ({ account: a.id, email: a.email, key: ownKeys[a.id] ?? null })), peers }),
+  cryptGenerate: async (account) => {
+    ownKeys[account] = { fingerprint: demoFingerprint(), created: now() };
+  },
+  cryptImport: async (account, path, text, password) => {
+    if (!path && !text?.trim()) throw 'Выберите файл ключа или вставьте ключ текстом';
+    if (text && !text.includes('PRIVATE KEY')) throw 'В файле нет закрытого ключа OpenPGP';
+    if (password === 'wrong') throw 'Пароль ключа не подошёл';
+    ownKeys[account] = { fingerprint: demoFingerprint(), created: now() };
+  },
+  cryptPick: async () => 'C:\\Users\\demo\\Documents\\key.asc',
+  cryptExport: async (account, secret, password) => {
+    if (secret && password.length < 8) throw 'Закрытый ключ сохраняется только с паролем — не короче 8 знаков';
+    const email = accounts.find((a) => a.id === account)?.email ?? account;
+    return `C:\\Users\\demo\\Downloads\\${email}${secret ? ' — закрытый ключ' : ''}.asc`;
+  },
+  cryptDelete: async (account) => {
+    delete ownKeys[account];
+  },
+  cryptForget: async (addr) => {
+    peers = peers.filter((p) => p.addr !== addr);
+  },
   letterUnsubscribe: async (id) => {
     const r = sample().find((x) => x.id === id);
     if (!r?.list) throw 'Это письмо — не из рассылки';
@@ -392,7 +442,10 @@ export const demo: Api = {
   composeReply: async (id, mode) => {
     const r = sample().find((x) => x.id === id);
     const fwd = mode === 'forward';
-    return { ...blank(), to: fwd ? '' : `${r?.who ?? ''} <demo@example.com>`, subject: `${fwd ? 'Fwd' : 'Re'}: ${r?.subject ?? ''}`, body: `\n\n${r?.who ?? ''} пишет:\n> Письмо-образец демо`, forward: fwd ? id : null, answers: fwd ? null : id };
+    // Адрес отправителя: у Бориса и Андрея есть ключи (Борис просит шифровать).
+    const addr = r?.who === 'Борис Соколов' ? 'boris@example.com' : r?.who === 'Андрей Щукин' ? 'shchukin@example.com' : 'demo@example.com';
+    const sealed = !!r && SEALED.has(r.subject);
+    return { ...blank(), to: fwd ? '' : `${r?.who ?? ''} <${addr}>`, subject: `${fwd ? 'Fwd' : 'Re'}: ${r?.subject ?? ''}`, body: `\n\n${r?.who ?? ''} пишет:\n> Письмо-образец демо`, forward: fwd ? id : null, answers: fwd ? null : id, encrypt: sealed && !fwd };
   },
   composeDraft: async (id) => ({ ...blank(), subject: sample().find((x) => x.id === id)?.subject ?? '', replaces: id }),
   composeSend: async (d) => {
