@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, message, type Filter, type MailStatus, type MessageRow, type Plans, type ServerFound } from '../api';
+import { api, message, type Filter, type LetterAction, type MailStatus, type MessageRow, type Plans, type ServerFound } from '../api';
+import MovePicker from './MovePicker';
 import { folder, roleLabel, type FolderId } from '../folders';
 import { Header, Icon } from '../ui';
 import { whenText } from './When';
@@ -79,10 +80,77 @@ type Props = {
 };
 
 /** Строка списка: кто, тема, начало текста; когда, «важное», вложения. В поиске «везде» — ещё и папка. */
-function Row({ r, onOpen, showPlace, plan, apart }: { r: MessageRow; onOpen: () => void; showPlace: boolean; plan?: string; apart: boolean }) {
+type RowProps = {
+  r: MessageRow;
+  onOpen: () => void;
+  showPlace: boolean;
+  plan?: string;
+  apart: boolean;
+  /** Выбор писем: выбрано ли, переключить; пока что-то выбрано, нажатие на строку выбирает, а не открывает. */
+  selected?: boolean;
+  selecting?: boolean;
+  onSelect?: () => void;
+};
+
+function Row({ r, onOpen, showPlace, plan, apart, selected, selecting, onSelect }: RowProps) {
+  // Долгое нажатие на телефоне — выбрать письмо (и начать выбор). Android на долгое нажатие присылает ещё и
+  // contextmenu: выбор — один раз, что бы ни пришло первым. Правая кнопка мыши — тоже выбор.
+  const timer = useRef<number | null>(null);
+  const pressed = useRef(false);
+  const touch = useRef(false);
+  const stop = () => {
+    if (timer.current) window.clearTimeout(timer.current);
+    timer.current = null;
+  };
+  const longPress = () => {
+    stop();
+    if (pressed.current) return;
+    pressed.current = true;
+    onSelect?.();
+  };
   return (
-    <button type="button" className={`mail-row${r.flags.seen ? '' : ' unread'}`} onClick={onOpen}>
-      <span className="mail-dot" aria-label={r.flags.seen ? undefined : 'не прочитано'} />
+    <button
+      type="button"
+      className={`mail-row${r.flags.seen ? '' : ' unread'}${onSelect ? ' checkable' : ''}${selected ? ' selected' : ''}${selecting ? ' selecting' : ''}`}
+      aria-pressed={selecting ? !!selected : undefined}
+      onClick={() => {
+        if (pressed.current) return void (pressed.current = false);
+        if (selecting && onSelect) onSelect();
+        else onOpen();
+      }}
+      onPointerDown={(e) => {
+        touch.current = e.pointerType === 'touch';
+        pressed.current = false;
+        if (!touch.current || !onSelect) return;
+        timer.current = window.setTimeout(longPress, 500);
+      }}
+      onPointerUp={stop}
+      onPointerLeave={stop}
+      onPointerCancel={stop}
+      onContextMenu={(e) => {
+        if (!onSelect) return;
+        e.preventDefault();
+        if (touch.current) longPress();
+        else onSelect();
+      }}
+    >
+      {onSelect ? (
+        <span
+          className="mail-check"
+          role="checkbox"
+          aria-checked={!!selected}
+          aria-label={selected ? 'Снять выбор' : 'Выбрать письмо'}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect();
+          }}
+        >
+          <span className="mail-dot" aria-label={r.flags.seen ? undefined : 'не прочитано'} />
+          <span className="mail-box">{selected && <Icon name="check" size={14} stroke={3} />}</span>
+        </span>
+      ) : (
+        <span className="mail-dot" aria-label={r.flags.seen ? undefined : 'не прочитано'} />
+      )}
       <span className="lines">
         <span className="title">
           {r.who || 'без адреса'}
@@ -129,6 +197,22 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
   const input = useRef<HTMLInputElement>(null);
   const shown = useRef(0);
   shown.current = rows?.length ?? 0;
+  // Выбранные письма (строки списка) и действие с ними; reload — перечитать список после действия.
+  const [selected, setSelected] = useState<number[]>([]);
+  const [acting, setActing] = useState(false);
+  const [movingSel, setMovingSel] = useState(false);
+  const [reload, setReload] = useState(0);
+  // Другая папка, запрос или фильтры — выбор снимается; письма, которых в списке больше нет, из выбора уходят.
+  useEffect(() => setSelected([]), [id, q, filters, apart]);
+  useEffect(() => {
+    if (rows) setSelected((s) => (s.some((x) => !rows.some((r) => r.id === x)) ? s.filter((x) => rows.some((r) => r.id === x)) : s));
+  }, [rows]);
+  useEffect(() => {
+    if (!selected.length) return;
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setSelected([]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected.length]);
 
   // Поиск — когда перестали печатать.
   useEffect(() => {
@@ -191,7 +275,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, q, filters, accounts, synced, mailRev, apart]);
+  }, [id, q, filters, accounts, synced, mailRev, apart, reload]);
 
   const loadMore = () => {
     const last = rows?.[rows.length - 1];
@@ -228,6 +312,38 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       : '';
   const checked = mail?.last ? `Проверено в ${new Date(mail.last * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}` : '';
   const role = (r: MessageRow) => (filters.everywhere || box ? r.role : f.role);
+  // Строка в списке папки — вся цепочка в этом месте; в поиске и «везде» — само письмо.
+  const grouped = !q && !filters.everywhere && f.role !== 'drafts';
+  const toggleSel = (rid: number) => setSelected((s) => (s.includes(rid) ? s.filter((x) => x !== rid) : [...s, rid]));
+  const selRows = (rows ?? []).filter((r) => selected.includes(r.id));
+  const selAccounts = [...new Set(selRows.map((r) => r.account))];
+  // Папка, где лежат все выбранные письма (если одна), — её «В папку…» не предлагает.
+  const selFolder = selRows.length && selRows.every((r) => r.folder === selRows[0].folder) ? selRows[0].folder : undefined;
+  const doAct = (action: LetterAction, done: (n: number) => string, folder?: string) => {
+    setActing(true);
+    api
+      .lettersAct(selected, grouped ? place : null, action, folder)
+      .then((n) => {
+        toast(done(n));
+        setSelected([]);
+        setMovingSel(false);
+        shown.current = 0;
+        setReload((x) => x + 1);
+      })
+      .catch((e) => toast(message(e)))
+      .finally(() => setActing(false));
+  };
+  const letters = (n: number) => count(n, 'письмо', 'письма', 'писем');
+  const unreadHere = !searching && !filtered && (rows ?? []).some((r) => !r.flags.seen);
+  const readAll = () =>
+    api.folderReadAll(place, lists).then(
+      (n) => {
+        toast(n ? `Прочитано: ${letters(n)}` : 'Непрочитанных нет');
+        shown.current = 0;
+        setReload((x) => x + 1);
+      },
+      (e) => toast(message(e)),
+    );
   // Строка «Рассылки» — первой в списке «Входящих», пока не ищут и не фильтруют.
   const bundleRow =
     bundle && !searching && !filtered && onFolder ? (
@@ -302,7 +418,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
             )}
           </div>
         )}
-        {accounts > 0 && (
+        {accounts > 0 && selected.length === 0 && (
           <p className="small muted mail-status" aria-live="polite">
             <span>
               {mail?.running
@@ -319,6 +435,11 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
                 Проверить
               </button>
             )}
+            {unreadHere && (
+              <button type="button" className="link-btn" onClick={readAll}>
+                Все прочитаны
+              </button>
+            )}
           </p>
         )}
         {mail?.errors.map(([email, text]) => (
@@ -333,6 +454,65 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
         ))}
       </div>
 
+      {selected.length > 0 && (
+        <div className="select-bar" role="toolbar" aria-label="Выбранные письма">
+          <span className="select-count">
+            <button type="button" className="icon-btn" aria-label="Снять выбор" onClick={() => setSelected([])}>
+              <Icon name="x" size={18} />
+            </button>
+            Выбрано: {selected.length}
+            {rows && selected.length < rows.length && (
+              <button type="button" className="link-btn" onClick={() => setSelected(rows.map((r) => r.id))}>
+                Выбрать все
+              </button>
+            )}
+          </span>
+          <span className="select-actions">
+            <button type="button" className="icon-btn" title="Прочитано" aria-label="Отметить прочитанными" disabled={acting} onClick={() => doAct('read', (n) => (n ? `Прочитано: ${letters(n)}` : 'Уже прочитаны'))}>
+              <Icon name="mailread" size={20} />
+            </button>
+            <button type="button" className="icon-btn" title="Не прочитано" aria-label="Отметить непрочитанными" disabled={acting} onClick={() => doAct('unread', (n) => (n ? `Не прочитано: ${letters(n)}` : 'Уже не прочитаны'))}>
+              <Icon name="mailunread" size={20} />
+            </button>
+            <button type="button" className="icon-btn" title="Важное" aria-label="Отметить важными" disabled={acting} onClick={() => doAct('flag', (n) => (n ? `Важное: ${letters(n)}` : 'Уже важные'))}>
+              <Icon name="star" size={20} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title={selAccounts.length > 1 ? 'Письма из разных ящиков: у каждого свои папки' : 'В папку'}
+              aria-label="Перенести в папку"
+              disabled={acting || selAccounts.length !== 1 || f.role === 'drafts'}
+              onClick={() => setMovingSel(!movingSel)}
+            >
+              <Icon name="move" size={20} />
+            </button>
+            {f.role === 'junk' ? (
+              <button type="button" className="icon-btn" title="Не спам" aria-label="Не спам" disabled={acting} onClick={() => doAct('notspam', (n) => `Во «Входящие»: ${letters(n)}`)}>
+                <Icon name="inbox" size={20} />
+              </button>
+            ) : (
+              !['drafts', 'sent', 'trash'].includes(f.role) && (
+                <button type="button" className="icon-btn" title="Это спам" aria-label="Это спам" disabled={acting} onClick={() => doAct('spam', (n) => `В «Спам»: ${letters(n)}`)}>
+                  <Icon name="spam" size={20} />
+                </button>
+              )
+            )}
+            <button type="button" className="icon-btn" title={f.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} aria-label="Удалить" disabled={acting} onClick={() => doAct('delete', (n) => `Удалено: ${letters(n)}`)}>
+              <Icon name="trash" size={20} />
+            </button>
+          </span>
+        </div>
+      )}
+      {movingSel && selAccounts.length === 1 && (
+        <MovePicker
+          account={selAccounts[0]}
+          current={selFolder}
+          busy={acting}
+          onCancel={() => setMovingSel(false)}
+          onPick={(t, title) => doAct('move', (n) => `В «${title}»: ${letters(n)}`, t.name)}
+        />
+      )}
       {rows && rows.length > 0 ? (
         <>
           {switched && (
@@ -341,9 +521,19 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
             </p>
           )}
           <div className="mail-list">
-            {bundleRow}
+            {selected.length === 0 && bundleRow}
             {rows.map((r) => (
-              <Row key={r.id} r={r} showPlace={filters.everywhere || (id === 'inbox' && apart && searching && !!r.list)} plan={planOf(r)} apart={apart} onOpen={() => onOpen(r, role(r))} />
+              <Row
+                key={r.id}
+                r={r}
+                showPlace={filters.everywhere || (id === 'inbox' && apart && searching && !!r.list)}
+                plan={planOf(r)}
+                apart={apart}
+                selected={selected.includes(r.id)}
+                selecting={selected.length > 0}
+                onSelect={() => toggleSel(r.id)}
+                onOpen={() => onOpen(r, role(r))}
+              />
             ))}
           </div>
           {more && (

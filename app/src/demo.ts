@@ -121,6 +121,8 @@ const SAMPLE: [string, string, string, number, boolean, boolean, string, number,
   ['drafts', 'Юлия Петрова', 'Список на субботу', 5, true, false, '', 1, null],
   ['junk', 'Lottery Winner', 'Вы выиграли миллион!', 70, false, false, '', 1, null],
 ];
+/** Важные письма демо (номера строк SAMPLE с 1) — их отмечают действия с несколькими письмами. */
+const flaggedIds = new Set<number>();
 const sample = (): MessageRow[] =>
   accounts.length
     ? SAMPLE.map(([role, who, subject, hours, seen, attachments, snippet, count, list], i) => ({
@@ -131,7 +133,7 @@ const sample = (): MessageRow[] =>
         date: Math.floor(Date.now() / 1000 - hours * 3600),
         who,
         subject,
-        flags: { seen, flagged: false, answered: false },
+        flags: { seen, flagged: flaggedIds.has(i + 1), answered: false },
         attachments,
         snippet,
         count,
@@ -451,6 +453,29 @@ export const demo: Api = {
   cryptForget: async (addr) => {
     peers = peers.filter((p) => p.addr !== addr);
   },
+  lettersAct: async (ids, _place, action) => {
+    for (const id of ids) {
+      const i = id - 1;
+      const row = SAMPLE[i];
+      if (!row) continue;
+      if (action === 'read' || action === 'unread') row[4] = action === 'read';
+      else if (action === 'flag' || action === 'unflag') void (action === 'flag' ? flaggedIds.add(id) : flaggedIds.delete(id));
+      else if (action === 'delete' || action === 'move') row[0] = action === 'delete' ? 'trash' : 'archive';
+      else if (action === 'spam') row[0] = 'junk';
+      else if (action === 'notspam') row[0] = 'inbox';
+    }
+    return ids.length;
+  },
+  folderReadAll: async (place) => {
+    let n = 0;
+    for (const row of SAMPLE) if (place.kind === 'role' && row[0] === place.role && !row[4]) (row[4] = true), n++;
+    return n;
+  },
+  moveTargets: async () => [
+    { name: 'inbox', title: 'Входящие', role: 'inbox' },
+    { name: 'Archive', title: 'Архив', role: 'other' },
+    { name: 'Work', title: 'Работа', role: 'other' },
+  ],
   letterUnsubscribe: async (id) => {
     const r = sample().find((x) => x.id === id);
     if (!r?.list) throw 'Это письмо — не из рассылки';

@@ -77,6 +77,8 @@ pub struct LetterView {
     account: String,
     /// Назначение папки: inbox, sent, drafts…
     role: String,
+    /// Папка на сервере — «В папку…» её не предлагает.
+    folder: String,
     flags: Flags,
     /// Письмо рассылки: её имя и как от неё отписаться.
     list: Option<ListView>,
@@ -141,7 +143,7 @@ pub async fn letter_open(state: State<'_, AppState>, mail: State<'_, Mail>, id: 
         mail.jobs();
     }
     let list = list_view(&state, &stored)?;
-    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), flags, list, seal: o.seal, letter: letter::parse(&o.raw, images) })
+    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), folder: stored.folder.clone(), flags, list, seal: o.seal, letter: letter::parse(&o.raw, images) })
 }
 
 /// Письмо цепочки для экрана: кто, когда, начало текста; целиком его открывает `letter_open`.
@@ -569,6 +571,97 @@ pub async fn compose_save(state: State<'_, AppState>, mail: State<'_, Mail>, dra
     }
     mail.jobs();
     Ok(())
+}
+
+/// Действие с письмами списка: read, unread, flag, unflag, delete, spam, notspam, move (в папку `folder`).
+/// `place` — место списка: строка там — вся цепочка в этом месте, действие — со всеми её письмами; без
+/// `place` (поиск по всей почте) — с самими письмами. Возвращает, сколько писем затронуто.
+#[tauri::command]
+pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i64>, place: Option<crate::mail::Where>, action: String, folder: Option<String>) -> Res<usize> {
+    let st = state.store()?;
+    let db = st.conn();
+    let place = place.map(crate::mail::place_of).transpose()?;
+    let mut all: Vec<i64> = Vec::new();
+    for id in ids {
+        match &place {
+            Some(p) => all.extend(maildb::row_ids(db, p, id).map_err(err)?),
+            None => all.push(id),
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    let letters: Vec<Stored> = all.iter().filter_map(|id| maildb::stored(db, *id).ok().flatten()).collect();
+    if letters.is_empty() {
+        return Err("Писем уже нет — обновите список".into());
+    }
+    let to_role = |s: &Stored, role: Role, name: &str| -> Res<String> {
+        maildb::folder_with_role(db, &s.account, role).map_err(err)?.ok_or_else(|| format!("У ящика нет папки «{name}»"))
+    };
+    let n = match action.as_str() {
+        "read" => queue::flag_many(db, &letters, "\\Seen", true).map_err(err)?,
+        "unread" => queue::flag_many(db, &letters, "\\Seen", false).map_err(err)?,
+        "flag" => queue::flag_many(db, &letters, "\\Flagged", true).map_err(err)?,
+        "unflag" => queue::flag_many(db, &letters, "\\Flagged", false).map_err(err)?,
+        "delete" => {
+            for s in &letters {
+                queue::delete(db, s).map_err(err)?;
+            }
+            letters.len()
+        }
+        "spam" | "notspam" => {
+            // Сначала — куда каждое письмо (у каждого ящика своя папка), потом переносы: если у какого-то ящика
+            // папки нет, не переносится ничего.
+            let (role, name) = if action == "spam" { (Role::Junk, "Спам") } else { (Role::Inbox, "Входящие") };
+            let targets = letters.iter().map(|s| to_role(s, role, name)).collect::<Res<Vec<String>>>()?;
+            for (s, to) in letters.iter().zip(&targets) {
+                queue::move_to(db, s, to).map_err(err)?;
+            }
+            letters.len()
+        }
+        "move" => {
+            let to = folder.filter(|f| !f.is_empty()).ok_or("Выберите папку")?;
+            if letters.iter().any(|s| s.account != letters[0].account) {
+                return Err("В папку переносятся письма одного ящика: у каждого ящика свои папки".into());
+            }
+            for s in &letters {
+                queue::move_to(db, s, &to).map_err(err)?;
+            }
+            letters.len()
+        }
+        _ => return Err("неизвестное действие".into()),
+    };
+    drop(st);
+    mail.jobs();
+    Ok(n)
+}
+
+/// Отметить прочитанными все письма места (`lists` — как у списка: только рассылки, без них или все).
+#[tauri::command]
+pub fn folder_read_all(state: State<'_, AppState>, mail: State<'_, Mail>, place: crate::mail::Where, lists: Option<bool>) -> Res<usize> {
+    let st = state.store()?;
+    let db = st.conn();
+    let place = crate::mail::place_of(place)?;
+    let ids = maildb::unread_ids(db, &place, lists).map_err(err)?;
+    let letters: Vec<Stored> = ids.iter().filter_map(|id| maildb::stored(db, *id).ok().flatten()).collect();
+    let n = queue::flag_many(db, &letters, "\\Seen", true).map_err(err)?;
+    drop(st);
+    mail.jobs();
+    Ok(n)
+}
+
+/// Папка, куда можно перенести письмо.
+#[derive(Serialize)]
+pub struct Target {
+    name: String,
+    title: String,
+    role: String,
+}
+
+/// Папки ящика, куда можно перенести письма (все, кроме «Черновиков»).
+#[tauri::command]
+pub fn move_targets(state: State<'_, AppState>, account: String) -> Res<Vec<Target>> {
+    let id = account::id_of(&account);
+    Ok(maildb::move_targets(state.store()?.conn(), &id).map_err(err)?.into_iter().map(|(name, title, role)| Target { name, title, role }).collect())
 }
 
 /// Подсказки «Кому» — только из переписки.

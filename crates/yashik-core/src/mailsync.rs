@@ -410,7 +410,7 @@ pub async fn search_server(store: &Mutex<Store>, account: &Account, place: &mail
 }
 
 /// Номера писем для запроса: подряд идущие — диапазоном, «101:104,200».
-fn uid_set(uids: &[u32]) -> String {
+pub(crate) fn uid_set(uids: &[u32]) -> String {
     let mut sorted = uids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();

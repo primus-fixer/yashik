@@ -30,6 +30,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub enum Job {
     /// Поставить или снять отметку: `\Seen`, `\Flagged`, `\Answered`.
     Flag { folder: String, uid: u32, flag: String, on: bool },
+    /// Та же отметка сразу нескольким письмам папки — одной командой.
+    Flags { folder: String, uids: Vec<u32>, flag: String, on: bool },
     /// Перенести в другую папку (удалить — в «Корзину», отложить — в «Отложенные»; `create` — создать её).
     Move {
         folder: String,
@@ -37,6 +39,9 @@ pub enum Job {
         to: String,
         #[serde(default)]
         create: bool,
+        /// Удаление (перенос в «Корзину») — так и сказать, если не вышло.
+        #[serde(default)]
+        trash: bool,
     },
     /// Стереть из папки насовсем.
     Expunge { folder: String, uid: u32 },
@@ -122,7 +127,7 @@ pub fn drop_send(db: &Connection, message_id: &str) -> rusqlite::Result<usize> {
 pub fn delete(db: &Connection, s: &Stored) -> rusqlite::Result<()> {
     let trash = maildb::folder_with_role(db, &s.account, Role::Trash)?;
     let job = match trash.filter(|t| s.role != Role::Trash && *t != s.folder) {
-        Some(to) => Job::Move { folder: s.folder.clone(), uid: s.uid, to, create: false },
+        Some(to) => Job::Move { folder: s.folder.clone(), uid: s.uid, to, create: false, trash: true },
         None => Job::Expunge { folder: s.folder.clone(), uid: s.uid },
     };
     maildb::hide(db, s.id, true)?;
@@ -142,6 +147,52 @@ pub fn flag(db: &Connection, s: &Stored, flag: &str, on: bool) -> rusqlite::Resu
     maildb::set_message_flags(db, s.id, flags)?;
     push(db, &s.account, &Job::Flag { folder: s.folder.clone(), uid: s.uid, flag: flag.to_string(), on }, None, None, None)?;
     Ok(flags)
+}
+
+/// Сколько писем в одной команде на сервер: длинную строку команды сервер может не принять.
+const FLAGS_CHUNK: usize = 500;
+
+/// Отметка сразу нескольким письмам: на устройстве — сразу, на сервер — одной командой на папку
+/// (на каждые [`FLAGS_CHUNK`] писем). Возвращает, у скольких писем отметка поменялась.
+pub fn flag_many(db: &Connection, letters: &[Stored], flag: &str, on: bool) -> rusqlite::Result<usize> {
+    let mut groups: Vec<((String, String), Vec<u32>)> = Vec::new();
+    let mut changed = 0;
+    for s in letters {
+        let mut flags = s.flags;
+        let before = flags;
+        match flag {
+            "\\Seen" => flags.seen = on,
+            "\\Flagged" => flags.flagged = on,
+            _ => return Err(rusqlite::Error::InvalidParameterName(flag.to_string())),
+        }
+        if flags == before {
+            continue;
+        }
+        maildb::set_message_flags(db, s.id, flags)?;
+        changed += 1;
+        let key = (s.account.clone(), s.folder.clone());
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, uids)) => uids.push(s.uid),
+            None => groups.push((key, vec![s.uid])),
+        }
+    }
+    for ((account, folder), mut uids) in groups {
+        uids.sort_unstable();
+        for part in uids.chunks(FLAGS_CHUNK) {
+            push(db, &account, &Job::Flags { folder: folder.clone(), uids: part.to_vec(), flag: flag.to_string(), on }, None, None, None)?;
+        }
+    }
+    Ok(changed)
+}
+
+/// Перенести письмо в другую папку ящика: из своей оно пропадает сразу, в новой появится после загрузки.
+pub fn move_to(db: &Connection, s: &Stored, to: &str) -> rusqlite::Result<()> {
+    if s.folder == to {
+        return Ok(());
+    }
+    maildb::hide(db, s.id, true)?;
+    push(db, &s.account, &Job::Move { folder: s.folder.clone(), uid: s.uid, to: to.to_string(), create: false, trash: false }, None, None, Some(s.id))?;
+    Ok(())
 }
 
 /// Черновик — в «Черновики»; черновик, который он заменил, стирается (на устройстве сразу скрыт).
@@ -295,8 +346,10 @@ fn describe(job: &Job, error: &str) -> String {
             format!("Письмо «{}» не отправилось: {error}.{kept}", if subject.is_empty() { "без темы" } else { subject })
         }
         Job::Append { subject, .. } => format!("Черновик «{}» не сохранился: {error}", if subject.is_empty() { "без темы" } else { subject }),
-        Job::Move { .. } | Job::Expunge { .. } => format!("Письмо не удалилось: {error}"),
-        Job::Flag { .. } => format!("Отметка не поставилась: {error}"),
+        Job::Move { trash: true, .. } => format!("Письмо не удалилось: {error}"),
+        Job::Move { to, .. } => format!("Письмо не перенеслось в «{}»: {error}", crate::imap::decode_utf7(to)),
+        Job::Expunge { .. } => format!("Письмо не удалилось: {error}"),
+        Job::Flag { .. } | Job::Flags { .. } => format!("Отметка не поставилась: {error}"),
         Job::Copy { .. } => format!("Копия письма не сохранилась в «Отправленных»: {error}"),
         Job::Unsnooze { .. } => format!("Отложенное письмо не вернулось: {error}"),
         Job::Purge { .. } => format!("Черновик отправленного письма не удалился: {error}"),
@@ -393,7 +446,8 @@ where
     let raw = || q.raw.as_deref().ok_or_else(|| Error::Other("в очереди нет самого письма".to_string()));
     match &q.job {
         Job::Flag { folder, uid, flag, on } => remote::set_flag(imap(session, connect).await?, server, folder, *uid, flag, *on).await,
-        Job::Move { folder, uid, to, create } => {
+        Job::Flags { folder, uids, flag, on } => remote::set_flags(imap(session, connect).await?, server, folder, &crate::mailsync::uid_set(uids), flag, *on).await,
+        Job::Move { folder, uid, to, create, .. } => {
             let s = imap(session, connect).await?;
             if *create {
                 remote::create_folder(s, server, to).await?;
@@ -629,6 +683,115 @@ pub(crate) mod tests {
             assert!(remote::has_message_id(&mut s, &server, "Sent", &built.message_id).await.unwrap());
             remote::logout(s).await;
             assert_eq!(waiting(), Waiting::default());
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn many_letters_one_command_per_folder() {
+        // Без сервера: отметка на устройстве сразу, команды — по папкам и кусками по FLAGS_CHUNK.
+        let (dir, store) = store();
+        let st = store.lock().unwrap();
+        let letter = |id: i64, account: &str, folder: &str, uid: u32, seen: bool| Stored {
+            id,
+            account: account.into(),
+            folder: folder.into(),
+            role: Role::Inbox,
+            uid,
+            date: 0,
+            subject: String::new(),
+            flags: Flags { seen, ..Default::default() },
+            message_id: None,
+            list: None,
+            unsubscribe: None,
+            one_click: false,
+            encrypted: false,
+        };
+        let mut many: Vec<Stored> = (0..1201).map(|i| letter(i, "a", "INBOX", 10_000 - i as u32, false)).collect();
+        many.push(letter(2000, "a", "Work", 7, false));
+        many.push(letter(2001, "b", "INBOX", 7, false));
+        many.push(letter(2002, "b", "INBOX", 8, true));
+        assert_eq!(flag_many(st.conn(), &many, "\\Seen", true).unwrap(), 1203, "уже прочитанное не считается");
+        let jobs: Vec<(String, Job)> = st
+            .conn()
+            .prepare("SELECT account, job FROM mail_job ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap())))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let sizes: Vec<(&str, &str, usize)> = jobs
+            .iter()
+            .map(|(a, j)| match j {
+                Job::Flags { folder, uids, flag, on: true } if flag == "\\Seen" => (a.as_str(), folder.as_str(), uids.len()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(sizes, [("a", "INBOX", 500), ("a", "INBOX", 500), ("a", "INBOX", 201), ("a", "Work", 1), ("b", "INBOX", 1)]);
+        let Job::Flags { uids, .. } = &jobs[0].1 else { unreachable!() };
+        assert!(uids.windows(2).all(|w| w[0] < w[1]), "по порядку — сервер сожмёт в диапазоны");
+        assert!(flag_many(st.conn(), &many[..1], "\\Answered", true).is_err(), "только «прочитано» и «важное»");
+        drop(st);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bulk_flags_and_moves_reach_the_server() {
+        let Some(p) = pymap() else { return };
+        let (dir, store) = store();
+        let server = Server::new("127.0.0.1", p.port);
+        let account = demo("demopass", server.clone());
+        rt().block_on(async {
+            let connect = || async {
+                let tcp = TcpStream::connect(("127.0.0.1", p.port)).await.map_err(|e| Error::Network(e.to_string()))?;
+                crate::imap::login(async_imap::Client::new(tcp), &account, &server).await
+            };
+            let no_send = |_b: Built| async { Err::<(), _>(Error::Network("нет сети".into())) };
+            let inbox = || maildb::list(store.lock().unwrap().conn(), &Place::Role(Role::Inbox), "", None, 50).unwrap().rows;
+            let stored = |mid: i64| maildb::stored(store.lock().unwrap().conn(), mid).unwrap().unwrap();
+            let on_server = |folder: &'static str| async move {
+                let mut s = connect().await.unwrap();
+                s.select(folder).await.unwrap();
+                let f = s.uid_fetch("1:*", "FLAGS").await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+                let out: Vec<(u32, Vec<String>)> = f.iter().map(|m| (m.uid.unwrap(), m.flags().map(|x| format!("{x:?}")).collect())).collect();
+                remote::logout(s).await;
+                out
+            };
+
+            let mut s = connect().await.unwrap();
+            mailsync::sync_session(&mut s, &store, &account, &Options { since: None, max_size: mailsync::MAX_SIZE }, &|_| ()).await.unwrap();
+            remote::logout(s).await;
+            let letters: Vec<Stored> = inbox().iter().map(|r| stored(r.id)).collect();
+            assert!(letters.len() >= 3);
+            let already = letters.iter().filter(|s| s.flags.flagged).count();
+
+            // «Важное» всем письмам «Входящих»: на устройстве сразу, на сервер — одна команда.
+            let changed = flag_many(store.lock().unwrap().conn(), &letters, "\\Flagged", true).unwrap();
+            assert_eq!(changed, letters.len() - already);
+            assert_eq!(waiting(store.lock().unwrap().conn()).unwrap().actions, 1);
+            assert!(letters.iter().all(|s| stored(s.id).flags.flagged));
+            let ran = run(&store, &account, connect, no_send).await.unwrap();
+            assert_eq!((ran.done, ran.refused.len()), (1, 0), "{:?}", ran.refused);
+            assert!(on_server("INBOX").await.iter().all(|(_, f)| f.iter().any(|x| x == "Flagged")));
+
+            // Снять — тоже одной командой.
+            let now: Vec<Stored> = letters.iter().map(|s| stored(s.id)).collect();
+            flag_many(store.lock().unwrap().conn(), &now, "\\Flagged", false).unwrap();
+            run(&store, &account, connect, no_send).await.unwrap();
+            assert!(on_server("INBOX").await.iter().all(|(_, f)| !f.iter().any(|x| x == "Flagged")));
+
+            // В другую папку: из списка пропадает сразу, на сервере — переезжает.
+            let hello = letters.iter().find(|s| s.subject == "Hello, World!").unwrap().clone();
+            let sent_before = on_server("Sent").await.len();
+            move_to(store.lock().unwrap().conn(), &hello, "Sent").unwrap();
+            assert!(!inbox().iter().any(|r| r.id == hello.id));
+            let ran = run(&store, &account, connect, no_send).await.unwrap();
+            assert_eq!((ran.done, ran.refused.len()), (1, 0), "{:?}", ran.refused);
+            assert!(!on_server("INBOX").await.iter().any(|(uid, _)| *uid == hello.uid));
+            assert_eq!(on_server("Sent").await.len(), sent_before + 1);
+            assert_eq!(waiting(store.lock().unwrap().conn()).unwrap(), Waiting::default());
         });
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

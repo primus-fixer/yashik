@@ -73,7 +73,7 @@ pub fn snooze(st: &mut Store, s: &Stored, until: i64) -> Result<Snooze, String> 
             return Err("Письмо уже отложено".into());
         }
         maildb::hide(db, s.id, true).map_err(e)?;
-        queue::push(db, &s.account, &Job::Move { folder: s.folder.clone(), uid: s.uid, to: folder.clone(), create: true }, None, None, Some(s.id)).map_err(e)?;
+        queue::push(db, &s.account, &Job::Move { folder: s.folder.clone(), uid: s.uid, to: folder.clone(), create: true, trash: false }, None, None, Some(s.id)).map_err(e)?;
         Snooze { account: s.account.clone(), message_id: message_id.clone(), folder, back_to: s.folder.clone(), until, subject: s.subject.clone() }
     };
     st.put(SNOOZE, &record_id(&s.account, &message_id), &rec).map_err(e)?;

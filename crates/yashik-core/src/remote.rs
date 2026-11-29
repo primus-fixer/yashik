@@ -44,6 +44,14 @@ pub async fn set_flag<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut 
     Ok(())
 }
 
+/// Отметка сразу нескольким письмам папки (`uids` — набор номеров IMAP, «1:5,9»).
+pub async fn set_flags<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, uids: &str, flag: &str, on: bool) -> Result<(), Error> {
+    timed(server, s.select(folder), failed(server, "папка не открылась")).await?;
+    let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
+    timed(server, async { s.uid_store(uids, &query).await?.try_collect::<Vec<_>>().await }, failed(server, "отметки не поставились")).await?;
+    Ok(())
+}
+
 /// Положить письмо в папку (черновик — в «Черновики», копию отправленного — в «Отправленные»).
 pub async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, flags: &str, raw: &[u8]) -> Result<(), Error> {
     timed(server, s.append(folder, Some(flags), None, raw), failed(server, "письмо не сохранилось в папке")).await
