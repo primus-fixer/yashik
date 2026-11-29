@@ -433,9 +433,31 @@ pub fn box_folders(state: State<'_, AppState>) -> Res<Vec<BoxView>> {
     Ok(maildb::box_folders(st.conn()).map_err(err)?.into_iter().map(|f| BoxView { email: email(&f.account), folder: f }).collect())
 }
 
-/// Непрочитанные по общим папкам — для меню.
+/// Непрочитанные по общим папкам — для меню. Рассылки отдельно — у «Входящих» без них, у «Рассылок» свои.
 #[tauri::command]
 pub fn unread(state: State<'_, AppState>) -> Res<HashMap<String, u32>> {
+    let apart = lists_apart(&state);
     let st = state.store()?;
-    Ok(maildb::unread(st.conn()).map_err(err)?.into_iter().collect())
+    Ok(maildb::unread(st.conn(), apart).map_err(err)?.into_iter().collect())
+}
+
+/// Настройка «Рассылки отдельно» — у каждого устройства своя.
+const LISTS: &str = "mail.lists";
+
+/// Рассылки — в своей папке и без уведомлений (так по умолчанию) или вместе с личными письмами во «Входящих».
+pub fn lists_apart(state: &AppState) -> bool {
+    state.store().ok().and_then(|st| st.meta(LISTS).ok().flatten()).is_none_or(|v| v != "inbox")
+}
+
+#[tauri::command]
+pub fn lists_get(state: State<'_, AppState>) -> bool {
+    lists_apart(&state)
+}
+
+#[tauri::command]
+pub fn lists_set(app: AppHandle, state: State<'_, AppState>, apart: bool) -> Res<()> {
+    state.store()?.set_meta(LISTS, if apart { "apart" } else { "inbox" }).map_err(err)?;
+    // Подсказка значка в трее считает непрочитанные по-новому.
+    crate::background::after_sync(&app);
+    Ok(())
 }

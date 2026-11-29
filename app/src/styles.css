@@ -298,6 +298,33 @@ select.chip {
   align-self: center;
 }
 
+/* Строка «Рассылки» над письмами «Входящих»: значок вместо точки, сколько новых — справа. */
+
+.mail-row.bundle {
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  min-height: 56px;
+}
+
+.mail-row.bundle > svg {
+  color: var(--own);
+}
+
+/* Рассылка письма и отписка — полосой под заголовком письма. */
+
+.letter-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--inset);
+}
+
+.letter-list .key-actions {
+  flex-basis: 100%;
+}
+
 /* Папка письма в поиске «везде». */
 
 .mail-place {

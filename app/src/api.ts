@@ -40,6 +40,8 @@ export type MessageRow = {
   place: string;
   /** По нему у строки видно, что письмо отложено или запланировано. */
   message_id: string | null;
+  /** Рассылка: её имя; у личных писем — null. */
+  list: string | null;
 };
 
 /** Отложенное письмо: вернётся в back_to в until (секунды Unix). */
@@ -68,7 +70,8 @@ export type ClaudeStatus = { desktop: boolean; on: boolean; write: boolean; boxe
 export type BoxFolder = { email: string; account: string; name: string; title: string; role: string; total: number; unread: number };
 
 /** Фильтры списка и поиска: везде (кроме «Спама» и «Корзины»), непрочитанные, важные, с вложениями, новее since. */
-export type Filter = { everywhere?: boolean; unread?: boolean; flagged?: boolean; attachments?: boolean; since?: number | null };
+/** lists: true — только рассылки, false — без них, null — все. */
+export type Filter = { everywhere?: boolean; unread?: boolean; flagged?: boolean; attachments?: boolean; since?: number | null; lists?: boolean | null };
 
 /** Найденное поиском на сервере и ящики, где искать не получилось. */
 export type ServerFound = { rows: MessageRow[]; failed: [string, string][] };
@@ -116,7 +119,12 @@ export type LetterView = {
   html: string | null;
   images_blocked: boolean;
   attachments: { index: number; name: string; mime: string; size: number }[];
+  /** Письмо рассылки: её имя и как отписаться (one_click — одним запросом, mail — письмом на to, web — на её странице). */
+  list: { name: string; way: 'one_click' | 'mail' | 'web' | null; to: string | null; unsubscribed: number | null } | null;
 };
+
+/** Итог отписки: рассылка приняла запрос; ушло письмо (queued — уйдёт, когда появится связь); открыта её страница. */
+export type Unsubscribed = { kind: 'done' } | { kind: 'sent'; to: string; queued: boolean } | { kind: 'web' };
 
 /** Письмо в работе: адреса — строкой через запятую. */
 export type Draft = {
@@ -175,6 +183,9 @@ const real = {
   mailStatus: () => call<MailStatus>('mail_status'),
   storageGet: () => call<Storage>('storage_get'),
   storageSet: (keep: Keep) => call<void>('storage_set', { keep }),
+  /** Рассылки отдельно от личных писем — в своей папке, без уведомлений. */
+  listsGet: () => call<boolean>('lists_get'),
+  listsSet: (apart: boolean) => call<void>('lists_set', { apart }),
   mailSyncNow: () => call<void>('mail_sync_now'),
   onMail: async (listener: (st: MailStatus) => void) => (await import('@tauri-apps/api/event')).listen<MailStatus>('mail', (ev) => listener(ev.payload)),
   // Письмо: открыть, ссылки, вложения, удалить, отметки.
@@ -203,6 +214,7 @@ const real = {
   onArchive: async (listener: (p: Progress) => void) => (await import('@tauri-apps/api/event')).listen<Progress>('archive', (ev) => listener(ev.payload)),
   backgroundSet: (change: { notify?: boolean; tray?: boolean; autostart?: boolean }) => call<Background>('background_set', change),
   letterLink: (url: string) => call<void>('letter_link', { url }),
+  letterUnsubscribe: (id: number) => call<Unsubscribed>('letter_unsubscribe', { id }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
   letterDelete: (id: number) => call<void>('letter_delete', { id }),
   letterFlag: (id: number, flag: 'seen' | 'flagged', on: boolean) => call<LetterView['flags']>('letter_flag', { id, flag, on }),

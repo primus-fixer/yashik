@@ -21,6 +21,7 @@ pub mod compose;
 /// Открытое письмо: текст, безопасный HTML, вложения.
 pub mod later;
 pub mod letter;
+pub mod lists;
 /// Письма в базе: папки, заголовки, указатель поиска.
 pub mod maildb;
 pub mod mcp;

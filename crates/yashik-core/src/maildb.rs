@@ -62,6 +62,10 @@ pub fn migrate(db: &Connection) -> Result<()> {
     add_column(db, "hidden", "INTEGER NOT NULL DEFAULT 0")?;
     // Когда письмо загружено целиком: недавно открытые старые письма остаются на устройстве ещё неделю.
     add_column(db, "body_at", "INTEGER")?;
+    // Рассылки: имя рассылки, как отписаться, одним ли запросом.
+    add_column(db, "list_id", "TEXT")?;
+    add_column(db, "unsub", "TEXT")?;
+    add_column(db, "one_click", "INTEGER NOT NULL DEFAULT 0")?;
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS mail_message_by_thread ON mail_message (thread);
         CREATE TABLE IF NOT EXISTS mail_ref (
@@ -90,7 +94,7 @@ pub fn migrate(db: &Connection) -> Result<()> {
     if !has {
         db.execute_batch("ALTER TABLE mail_job ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0")?;
     }
-    // Версия 2 — цепочки: письмам, загруженным раньше, не хватает References. Письма на устройстве — копия
+    // Версия 2 — цепочки: письмам, загруженным раньше, не хватает References; версия 3 — заголовков рассылок. Письма на устройстве — копия
     // сервера, поэтому их проще загрузить заново, чем дописывать: заголовки придут со следующей проверкой почты.
     let version: i64 = db.query_row("SELECT value FROM mail_meta WHERE key = 'schema'", [], |r| r.get(0)).optional()?.unwrap_or(1);
     if version < SCHEMA {
@@ -104,7 +108,7 @@ pub fn migrate(db: &Connection) -> Result<()> {
 }
 
 /// Версия таблиц писем: растёт, когда письма, загруженные раньше, надо загрузить заново.
-const SCHEMA: i64 = 2;
+const SCHEMA: i64 = 3;
 
 fn add_column(db: &Connection, name: &str, decl: &str) -> Result<()> {
     let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('mail_message') WHERE name = ?1")?.exists([name])?;
@@ -139,6 +143,11 @@ pub struct Header {
     pub in_reply_to: Option<String>,
     /// References: на какие письма цепочки это отвечает, от первого к последнему.
     pub references: Vec<String>,
+    /// Рассылка: её имя (List-Id, а без него — домен отправителя) — `None` у личных писем.
+    pub list: Option<String>,
+    /// Как отписаться (List-Unsubscribe) и можно ли одним запросом (RFC 8058).
+    pub unsubscribe: Option<String>,
+    pub one_click: bool,
     pub flags: Flags,
     pub size: u32,
     pub attachments: bool,
@@ -217,8 +226,8 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
     let tx = db.transaction()?;
     {
         let mut ins = tx.prepare(
-            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments, recipient_addrs, refs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments, recipient_addrs, refs, list_id, unsub, one_click)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT (account, folder, uid) DO UPDATE SET seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered
              RETURNING id",
         )?;
@@ -242,7 +251,10 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
                     h.size,
                     h.attachments,
                     h.recipient_addrs,
-                    h.references.join(" ")
+                    h.references.join(" "),
+                    h.list,
+                    h.unsubscribe,
+                    h.one_click
                 ],
                 |r| r.get(0),
             )?;
@@ -342,6 +354,8 @@ pub struct Row {
     pub place: String,
     /// Message-ID — по нему у строки видно, что письмо отложено или запланировано.
     pub message_id: Option<String>,
+    /// Рассылка: её имя; у личных писем — `None`.
+    pub list: Option<String>,
 }
 
 /// Что показать: общую папку всех ящиков (по назначению) или папку одного ящика.
@@ -368,6 +382,9 @@ pub struct Filter {
     /// Только письма новее (секунды Unix).
     #[serde(default)]
     pub since: Option<i64>,
+    /// Рассылки: `Some(true)` — только они, `Some(false)` — без них (личные), `None` — все.
+    #[serde(default)]
+    pub lists: Option<bool>,
 }
 
 /// Найденное: письма и, если по запросу ничего не было, а в другой раскладке нашлось, — каким запросом искали.
@@ -418,7 +435,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
     let mut sql = format!(
         "WITH p AS (
             SELECT m.id, m.account, m.folder, m.uid, m.date, m.from_name, m.from_addr, m.recipients, m.subject, m.seen, m.flagged,
-                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread, f.title, m.message_id
+                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread, f.title, m.message_id, m.list_id
             FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder"
     );
     if fts.is_some() {
@@ -458,6 +475,11 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
         sql.push_str(" AND m.date >= ?");
         args.push(since.into());
     }
+    match filter.lists {
+        Some(true) => sql.push_str(" AND m.list_id IS NOT NULL"),
+        Some(false) => sql.push_str(" AND m.list_id IS NULL"),
+        None => {}
+    }
     if let Some(expr) = fts {
         sql.push_str(" AND mail_fts MATCH ?");
         args.push(expr.to_string().into());
@@ -468,7 +490,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
                    MAX(p.flagged) OVER (PARTITION BY p.grp) AS any_flagged, MAX(p.attachments) OVER (PARTITION BY p.grp) AS any_att
             FROM p WINDOW w AS (PARTITION BY p.grp ORDER BY p.date DESC, p.id DESC)
         )
-        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread, title, message_id
+        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread, title, message_id, list_id
         FROM g WHERE rn = 1",
     );
     if let Some((date, id)) = before {
@@ -504,6 +526,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
             role: r.get(14)?,
             place: r.get(16)?,
             message_id: r.get(17)?,
+            list: r.get(18)?,
         };
         Ok((row, r.get::<_, String>(14)?, r.get::<_, i64>(15)?))
     })?;
@@ -670,9 +693,12 @@ pub struct Fresh {
 
 /// Непрочитанные письма «Входящих», пришедшие на сервер позже `after` (секунды Unix), новые первыми, и сколько
 /// их всего.
-pub fn fresh_inbox(db: &Connection, after: i64, limit: u32) -> Result<(Vec<Fresh>, u32)> {
-    let cond = "FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
-         WHERE f.role = 'inbox' AND m.seen = 0 AND m.hidden = 0 AND m.date > ?1";
+pub fn fresh_inbox(db: &Connection, after: i64, limit: u32, lists: bool) -> Result<(Vec<Fresh>, u32)> {
+    let cond = format!(
+        "FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
+         WHERE f.role = 'inbox' AND m.seen = 0 AND m.hidden = 0 AND m.date > ?1{}",
+        if lists { "" } else { " AND m.list_id IS NULL" }
+    );
     let total: u32 = db.query_row(&format!("SELECT COUNT(DISTINCT COALESCE(m.message_id, 'id:' || m.id)) {cond}"), [after], |r| r.get(0))?;
     let mut st = db.prepare(&format!("SELECT m.id, CASE WHEN m.from_name <> '' THEN m.from_name ELSE m.from_addr END, m.subject, m.date {cond} ORDER BY m.date DESC LIMIT ?2"))?;
     let rows = st.query_map(params![after, limit], |r| Ok(Fresh { id: r.get(0)?, who: r.get(1)?, subject: r.get(2)?, date: r.get(3)? }))?;
@@ -680,13 +706,24 @@ pub fn fresh_inbox(db: &Connection, after: i64, limit: u32) -> Result<(Vec<Fresh
 }
 
 /// Сколько непрочитанных в общих папках — для меню.
-pub fn unread(db: &Connection) -> Result<Vec<(String, u32)>> {
+pub fn unread(db: &Connection, lists_apart: bool) -> Result<Vec<(String, u32)>> {
     let mut st = db.prepare(
-        "SELECT f.role, COUNT(*) FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
+        "SELECT f.role, COUNT(*), SUM(m.list_id IS NOT NULL) FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
          WHERE m.seen = 0 AND m.hidden = 0 GROUP BY f.role",
     )?;
-    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    rows.collect()
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (role, all, lists) = row?;
+        // Рассылки отдельно: у «Входящих» — только личные, рассылки — своим счётом.
+        if role == "inbox" && lists_apart {
+            out.push(("newsletters".to_string(), lists));
+            out.push((role, all - lists));
+        } else {
+            out.push((role, all));
+        }
+    }
+    Ok(out)
 }
 
 /// Ящик отключили: его папки и письма на устройстве больше не нужны.
@@ -718,11 +755,15 @@ pub struct Stored {
     pub subject: String,
     pub flags: Flags,
     pub message_id: Option<String>,
+    /// Рассылка: имя, как отписаться, одним ли запросом.
+    pub list: Option<String>,
+    pub unsubscribe: Option<String>,
+    pub one_click: bool,
 }
 
 pub fn stored(db: &Connection, id: i64) -> Result<Option<Stored>> {
     db.query_row(
-        "SELECT m.id, m.account, m.folder, f.role, m.uid, m.date, m.subject, m.seen, m.flagged, m.answered, m.message_id
+        "SELECT m.id, m.account, m.folder, f.role, m.uid, m.date, m.subject, m.seen, m.flagged, m.answered, m.message_id, m.list_id, m.unsub, m.one_click
          FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.id = ?1",
         [id],
         |r| {
@@ -737,6 +778,9 @@ pub fn stored(db: &Connection, id: i64) -> Result<Option<Stored>> {
                 subject: r.get(6)?,
                 flags: Flags { seen: r.get(7)?, flagged: r.get(8)?, answered: r.get(9)? },
                 message_id: r.get(10)?,
+                list: r.get(11)?,
+                unsubscribe: r.get(12)?,
+                one_click: r.get(13)?,
             })
         },
     )
@@ -982,7 +1026,8 @@ mod tests {
         save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox)]).unwrap();
         save_messages(&mut db, "a", "INBOX", &[header(1, 1, "один", "x"), header(2, 2, "два", "y")]).unwrap();
         set_flags(&mut db, "a", "INBOX", &[(1, Flags { seen: true, ..Default::default() })]).unwrap();
-        assert_eq!(unread(&db).unwrap(), [("inbox".to_string(), 1)]);
+        assert_eq!(unread(&db, false).unwrap(), [("inbox".to_string(), 1)]);
+        assert_eq!(unread(&db, true).unwrap(), [("newsletters".to_string(), 0), ("inbox".to_string(), 1)]);
         remove(&mut db, "a", "INBOX", &[2]).unwrap();
         assert_eq!(known(&db, "a", "INBOX").unwrap().len(), 1);
         assert!(list(&db, &Place::Role(Role::Inbox), "два", None, 10).unwrap().rows.is_empty());
@@ -1159,8 +1204,27 @@ mod tests {
         read.flags.seen = true;
         save_messages(&mut db, "a", "INBOX", &[header(1, 100, "старое", "Юлия"), header(2, 200, "новое", "Андрей"), read]).unwrap();
         save_messages(&mut db, "a", "Sent", &[header(1, 400, "моё", "я")]).unwrap();
-        let (list, total) = fresh_inbox(&db, 150, 10).unwrap();
+        let (list, total) = fresh_inbox(&db, 150, 10, true).unwrap();
         assert_eq!((list.iter().map(|f| (f.who.as_str(), f.subject.as_str())).collect::<Vec<_>>(), total), (vec![("Андрей", "новое")], 1));
-        assert_eq!(fresh_inbox(&db, 0, 1).unwrap().1, 2);
+        assert_eq!(fresh_inbox(&db, 0, 1, true).unwrap().1, 2);
+    }
+
+    #[test]
+    fn newsletters_apart() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox)]).unwrap();
+        let news = Header { list: Some("Ozon news".into()), unsubscribe: Some("<https://ozon.example/u>".into()), one_click: true, ..header(2, 200, "Скидки", "Ozon") };
+        save_messages(&mut db, "a", "INBOX", &[header(1, 100, "Привет", "Юлия"), news]).unwrap();
+        let rows = |lists: Option<bool>| list_filtered(&db, &Place::Role(Role::Inbox), "", &Filter { lists, ..Default::default() }, None, 10).unwrap().rows.into_iter().map(|r| (r.subject, r.list)).collect::<Vec<_>>();
+        assert_eq!(rows(Some(true)), [("Скидки".to_string(), Some("Ozon news".to_string()))]);
+        assert_eq!(rows(Some(false)), [("Привет".to_string(), None)]);
+        assert_eq!(rows(None).len(), 2);
+        // Уведомления — о личных письмах; рассылки — только если они вместе с личными.
+        assert_eq!(fresh_inbox(&db, 0, 10, false).unwrap().1, 1);
+        assert_eq!(fresh_inbox(&db, 0, 10, true).unwrap().1, 2);
+        assert_eq!(unread(&db, true).unwrap(), [("newsletters".to_string(), 1), ("inbox".to_string(), 1)]);
+        let id = list(&db, &Place::Role(Role::Inbox), "Скидки", None, 1).unwrap().rows[0].id;
+        let s = stored(&db, id).unwrap().unwrap();
+        assert_eq!((s.list.as_deref(), s.unsubscribe.as_deref(), s.one_click), (Some("Ozon news"), Some("<https://ozon.example/u>"), true));
     }
 }
