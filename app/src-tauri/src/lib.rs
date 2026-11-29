@@ -177,14 +177,10 @@ fn about(state: State<'_, AppState>) -> Res<About> {
     Ok(About { version: APP_VERSION, key_method: kit_secure::method(), device: st.device().to_string(), records: st.event_count().map_err(err)? })
 }
 
-/// Второй запуск: показать уже открытое окно.
+/// Второй запуск, значок в трее, коннектор Claude: показать уже открытое окно.
 #[cfg(desktop)]
 pub(crate) fn show_main(app: &tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
+    kit_tauri::tray::show_main(app);
 }
 
 /// `yashik --mcp` — посредник коннектора для приложения Claude.
@@ -199,7 +195,7 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![kit_tauri::tray::HIDDEN])))
         .plugin(tauri_plugin_dialog::init());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init()).plugin(tauri_plugin_barcode_scanner::init());
@@ -248,17 +244,15 @@ pub fn run() {
             if let Err(e) = background::apply_mode(app.handle()) {
                 eprintln!("почта в фоне: {e}");
             }
-            // Значок в трее. Не вышло (на компьютере нет области значков; в Linux без libayatana-appindicator
-            // библиотека значков падает, а не возвращает ошибку) — «Ящик» работает и без него.
+            // Значок в трее. Не вышло (на компьютере нет области значков, в Linux — библиотеки значков) —
+            // «Ящик» работает и без него.
             #[cfg(desktop)]
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| background::tray(app.handle()))) {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("значок в трее не появился: {e}"),
-                Err(_) => eprintln!("значок в трее не появился: нет библиотеки значков"),
+            if let Err(e) = background::tray(app.handle()) {
+                eprintln!("{e}");
             }
             // Запуск вместе с компьютером — сразу в трей, без окна (если значок в трее есть).
             #[cfg(desktop)]
-            if std::env::args().any(|a| a == "--hidden") && background::keep_running(app.handle()) {
+            if kit_tauri::tray::started_hidden() && background::keep_running(app.handle()) {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                     background::on_focus(app.handle(), false);
