@@ -231,9 +231,11 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
         ? 'Сначала впишите, кому письмо.'
         : keys.missing.length > 0
           ? `Нет ключа у ${keys.missing.join(', ')}: он появится, когда от них придёт письмо из программы с Autocrypt.`
-          : d.encrypt
-            ? 'Текст, тема и вложения зашифрованы: прочитают только получатели и вы.'
-            : 'У всех получателей есть ключи — письмо можно зашифровать.';
+          : keys.changed?.length
+            ? `Ключ ${keys.changed.join(', ')} сменился после проверки при встрече: собеседник мог поставить новую программу — или ключ подменили. Сверьте отпечатки заново: Настройки → Шифрование.`
+            : d.encrypt
+              ? 'Текст, тема и вложения зашифрованы: прочитают только получатели и вы.'
+              : 'У всех получателей есть ключи — письмо можно зашифровать.';
   const title = d.forward && !d.replaces ? 'Пересылка' : d.answers ? 'Ответ' : d.replaces ? 'Черновик' : 'Новое письмо';
 
   const run = (kind: 'send' | 'save') => {
@@ -440,7 +442,7 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
               <span>
                 <Icon name="lock" size={16} /> Зашифровать
               </span>
-              <span className={`small ${d.encrypt && !canEncrypt ? 'warn-text' : 'muted'}`}>{lockHint}</span>
+              <span className={`small ${(d.encrypt && !canEncrypt) || (canEncrypt && keys.changed?.length) ? 'warn-text' : 'muted'}`}>{lockHint}</span>
             </span>
           </label>
         )}

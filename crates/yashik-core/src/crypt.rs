@@ -25,6 +25,8 @@ use smallvec::smallvec;
 pub const KEY: &str = "pgp_key";
 /// Ключ собеседника: номер записи — его адрес в нижнем регистре.
 pub const PEER: &str = "pgp_peer";
+/// Подтверждённый при встрече ключ собеседника: номер записи — его адрес в нижнем регистре.
+pub const VERIFIED: &str = "pgp_verified";
 
 /// Свой ключ ящика.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,29 @@ pub struct Peer {
     pub mutual: bool,
     /// Дата письма, из которого взят ключ: ключ из более старого письма прежний не заменяет.
     pub at: i64,
+}
+
+/// Ключ собеседника подтверждён: отпечаток сверили при встрече, по телефону или по QR-коду. Это отдельная запись,
+/// а не поле ключа: ключ обновляется из писем, а подтверждение остаётся за отпечатком — пришёл другой ключ, и
+/// видно, что он сменился после проверки.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verified {
+    /// Адрес в нижнем регистре.
+    pub addr: String,
+    /// Отпечаток, который сверили, — шестнадцатеричный, без пробелов.
+    pub fingerprint: String,
+    /// Когда подтвердили (секунды Unix).
+    pub at: i64,
+}
+
+/// Доверие к ключу собеседника.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// Отпечаток сверен — это тот самый ключ.
+    Verified,
+    /// Сверяли другой ключ: ключ собеседника сменился после проверки.
+    Changed,
 }
 
 fn e(err: impl std::fmt::Display) -> String {
@@ -198,6 +223,82 @@ pub fn encryption_keys(cert: &SignedPublicKey) -> Vec<&SignedPublicSubKey> {
                 })
         })
         .collect()
+}
+
+// ---------------------------------------------------------------- подтверждение ключа
+
+/// Отпечаток без пробелов и двоеточий, заглавными буквами.
+pub fn clean_fingerprint(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_uppercase()
+}
+
+/// Подтверждён ли ключ собеседника `addr` с отпечатком `fingerprint`: `None` — не проверяли.
+pub fn trust(st: &Store, addr: &str, fingerprint: &str) -> Option<Trust> {
+    let v: Verified = st.get(VERIFIED, &addr.trim().to_lowercase()).ok().flatten()?;
+    Some(if v.fingerprint == clean_fingerprint(fingerprint) { Trust::Verified } else { Trust::Changed })
+}
+
+/// Подтвердить ключ собеседника: отпечатки сверены. Подтверждается только тот ключ, что сейчас известен
+/// по письмам: `fingerprint` — тот, что видел человек, — должен с ним совпасть.
+pub fn confirm(st: &mut Store, addr: &str, fingerprint: &str, now: i64) -> Result<(), String> {
+    let addr = addr.trim().to_lowercase();
+    let (p, _) = peer(st, &addr).ok_or_else(|| format!("Ключа {addr} нет — он появится, когда придёт письмо от собеседника"))?;
+    if p.fingerprint != clean_fingerprint(fingerprint) {
+        return Err(format!("Ключ {addr} сменился, пока его проверяли, — сверьте отпечатки снова"));
+    }
+    st.put(VERIFIED, &addr.clone(), &Verified { addr, fingerprint: p.fingerprint, at: now }).map_err(e)
+}
+
+/// Отпечаток своего ключа для QR-кода: `OPENPGP4FPR:<отпечаток>#a=<адрес>` — так его понимают OpenKeychain и
+/// Delta Chat (и «Ящик» на телефоне собеседника).
+pub fn fingerprint_uri(fingerprint: &str, addr: &str) -> String {
+    let mut a = String::new();
+    for b in addr.trim().to_lowercase().bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            a.push(char::from(b));
+        } else {
+            a.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("OPENPGP4FPR:{}#a={a}", clean_fingerprint(fingerprint))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = s.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Что в QR-коде ключа: отпечаток (40 знаков у ключей v4, 64 — у v6) и адрес, если он есть
+/// (`OPENPGP4FPR:…#a=…`, у Delta Chat — ещё `&n=…&i=…&s=…`, их не трогаем). Не QR ключа — `None`.
+pub fn parse_fingerprint_uri(text: &str) -> Option<(String, Option<String>)> {
+    let t = text.trim();
+    let rest = t.get(..12).filter(|p| p.eq_ignore_ascii_case("openpgp4fpr:")).and(t.get(12..))?;
+    let (fpr, frag) = rest.split_once('#').unwrap_or((rest, ""));
+    let fpr: String = fpr.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+    if !(fpr.len() == 40 || fpr.len() == 64) || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let addr = frag.split('&').find_map(|kv| kv.strip_prefix("a=")).and_then(percent_decode).map(|a| a.trim().to_lowercase()).filter(|a| a.contains('@'));
+    Some((fpr, addr))
 }
 
 // ---------------------------------------------------------------- Autocrypt
@@ -656,6 +757,39 @@ mod tests {
         assert!(note(&mut st, p2.clone()).unwrap(), "новый ключ из нового письма");
         assert!(!note(&mut st, Peer { at: 120, ..p1 }).unwrap(), "старое письмо не возвращает старый ключ");
         assert_eq!(peer(&st, "EVE@example.com").unwrap().0.fingerprint, p2.fingerprint);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn peer_key_is_confirmed_by_fingerprint_and_qr() {
+        let dir = std::env::temp_dir().join(format!("yashik-crypt-{}", crate::new_id().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = crate::open(&dir.join("yashik.db"), &[5u8; 32], "aaaa").unwrap();
+        let (_, k1) = key("eve@example.com");
+        let (_, k2) = key("eve@example.com");
+        let p1 = peer_from(&autocrypt("eve@example.com", &k1).unwrap(), "eve@example.com", 100).unwrap();
+        note(&mut st, p1.clone()).unwrap();
+        assert_eq!(trust(&st, "eve@example.com", &p1.fingerprint), None);
+        assert!(confirm(&mut st, "Eve@example.com", "ABCD", 1).unwrap_err().contains("сменился"));
+        assert!(confirm(&mut st, "nobody@example.com", &p1.fingerprint, 1).unwrap_err().contains("нет"));
+        // Отпечаток — как его видел человек: группами, строчными буквами.
+        confirm(&mut st, "Eve@Example.com", &pretty(&p1.fingerprint).to_lowercase(), 1).unwrap();
+        assert_eq!(trust(&st, "EVE@example.com", &p1.fingerprint), Some(Trust::Verified));
+        // Новый ключ из письма: подтверждение — за прежним отпечатком, видно, что ключ сменился.
+        let p2 = peer_from(&autocrypt("eve@example.com", &k2).unwrap(), "eve@example.com", 200).unwrap();
+        note(&mut st, p2.clone()).unwrap();
+        assert_eq!(trust(&st, "eve@example.com", &p2.fingerprint), Some(Trust::Changed));
+        // QR-код: отпечаток и адрес; у Delta Chat — ещё имя и приглашение, они не мешают.
+        let uri = fingerprint_uri(&pretty(&p2.fingerprint), "Eve@Example.com");
+        assert_eq!(uri, format!("OPENPGP4FPR:{}#a=eve%40example.com", p2.fingerprint));
+        assert_eq!(parse_fingerprint_uri(&uri), Some((p2.fingerprint.clone(), Some("eve@example.com".into()))));
+        let delta = format!("openpgp4fpr:{}#a=eve%40example.com&n=Eve&i=abc&s=def", p2.fingerprint.to_lowercase());
+        assert_eq!(parse_fingerprint_uri(&delta), Some((p2.fingerprint.clone(), Some("eve@example.com".into()))));
+        assert_eq!(parse_fingerprint_uri(&format!("OPENPGP4FPR:{}", p2.fingerprint)), Some((p2.fingerprint.clone(), None)));
+        assert!(parse_fingerprint_uri("OPENPGP4FPR:1234ABCD").is_none());
+        assert!(parse_fingerprint_uri("https://example.com/").is_none());
+        assert!(parse_fingerprint_uri("ключ ключ ключ").is_none());
         drop(st);
         let _ = std::fs::remove_dir_all(dir);
     }

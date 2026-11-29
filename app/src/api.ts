@@ -154,6 +154,10 @@ export type LetterView = {
   /** Письмо рассылки: её имя и как отписаться (one_click — одним запросом, mail — письмом на to, web — на её странице). */
   list: { name: string; way: 'one_click' | 'mail' | 'web' | null; to: string | null; unsubscribed: number | null } | null;
   seal: Seal;
+  /** Подпись верна, а ключ отправителя подтверждён при встрече (verified) или сменился после проверки (changed). */
+  trust?: 'verified' | 'changed' | null;
+  /** Письмо — перенос своего ключа из другой программы: первые цифры кода и нынешний ключ ящика. */
+  setup?: { begin: string | null; own: string | null } | null;
 };
 
 /** Действия с письмами списка и письма. */
@@ -195,12 +199,20 @@ export type SignatureCheck = { kind: 'valid'; fingerprint: string } | { kind: 'u
 /** Зашифровано ли письмо, подписано ли, почему не расшифровалось. */
 export type Seal = { encrypted: boolean; signature: SignatureCheck | null; error: string | null };
 /** Можно ли зашифровать письмо этим получателям. */
-export type KeysView = { own: boolean; missing: string[]; mutual: boolean };
+export type KeysView = { own: boolean; missing: string[]; mutual: boolean; changed?: string[] };
 /** Настройки шифрования: ключи ящиков и собеседников. */
 export type CryptStatus = {
   boxes: { account: string; email: string; key: { fingerprint: string; created: number } | null }[];
-  peers: { addr: string; fingerprint: string; mutual: boolean; at: number }[];
+  /** verified — отпечаток сверен при встрече; changed — сверяли другой ключ, он сменился после проверки. */
+  peers: { addr: string; fingerprint: string; mutual: boolean; at: number; verified: boolean; changed: boolean }[];
 };
+/** Свой отпечаток и QR-код ключа для собеседника. */
+export type OwnQr = { email: string; fingerprint: string; svg: string };
+/** Что вышло из QR-кода ключа собеседника. */
+export type Scanned =
+  | { kind: 'verified' | 'already' | 'mismatch'; addr: string }
+  | { kind: 'no_key'; addr: string | null }
+  | { kind: 'own'; email: string };
 
 /** Загрузка писем — приходит и событием «mail». */
 export type MailStatus = {
@@ -354,6 +366,15 @@ const real = {
   cryptExport: (account: string, secret: boolean, password: string) => call<string>('crypt_export', { account, secret, password }),
   cryptDelete: (account: string) => call<void>('crypt_delete', { account }),
   cryptForget: (addr: string) => call<void>('crypt_forget', { addr }),
+  // Подтверждение ключа собеседника: свой отпечаток и QR, «отпечатки совпадают», QR собеседника.
+  cryptQr: (account: string) => call<OwnQr>('crypt_qr', { account }),
+  cryptVerify: (addr: string, fingerprint: string) => call<void>('crypt_verify', { addr, fingerprint }),
+  cryptUnverify: (addr: string) => call<void>('crypt_unverify', { addr }),
+  cryptScan: (text: string) => call<Scanned>('crypt_scan', { text }),
+  /** Перенести ключ ящика в другую программу письмом себе; код установки — в ответе. */
+  cryptSetupSend: (account: string) => call<{ code: string; queued: boolean }>('crypt_setup_send', { account }),
+  /** Ключ из письма-переноса — ключом ящика; replace — заменить другой ключ ящика. */
+  cryptSetupImport: (id: number, code: string, replace: boolean) => call<{ fingerprint: string; same: boolean }>('crypt_setup_import', { id, code, replace }),
 };
 
 export type Api = typeof real;

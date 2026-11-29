@@ -37,6 +37,7 @@ pub mod queue;
 pub mod remote;
 /// Поиск по почте: словоформы, транслит, раскладка.
 pub mod search;
+pub mod setup;
 pub mod templates;
 
 /// Как «Ящик» называется в сообщениях.

@@ -30,7 +30,7 @@ fn locate(state: &AppState, id: i64) -> Res<(Stored, Account, Option<Vec<u8>>)> 
 }
 
 /// Письмо целиком: из базы, а если ещё не загружено — с сервера (и сразу в базу).
-async fn raw_of(state: &AppState, id: i64) -> Res<(Stored, Account, Vec<u8>)> {
+pub(crate) async fn raw_of(state: &AppState, id: i64) -> Res<(Stored, Account, Vec<u8>)> {
     let (stored, account, raw) = locate(state, id)?;
     if let Some(raw) = raw {
         return Ok((stored, account, raw));
@@ -85,8 +85,20 @@ pub struct LetterView {
     list: Option<ListView>,
     /// Зашифровано ли, подписано ли и чьим ключом.
     seal: Seal,
+    /// Подпись верна, а ключ отправителя подтверждён при встрече (verified) или сменился после проверки (changed).
+    trust: Option<crypt::Trust>,
+    /// Письмо — перенос своего ключа из другой программы (Autocrypt Setup Message).
+    setup: Option<SetupView>,
     #[serde(flatten)]
     letter: Letter,
+}
+
+/// Перенос ключа в письме: первые цифры кода и нынешний ключ ящика (его заменит ключ из письма).
+#[derive(Serialize)]
+pub struct SetupView {
+    begin: Option<String>,
+    /// Отпечаток нынешнего ключа ящика группами по четыре знака.
+    own: Option<String>,
 }
 
 /// Рассылка письма для экрана.
@@ -144,7 +156,22 @@ pub async fn letter_open(state: State<'_, AppState>, mail: State<'_, Mail>, id: 
         mail.jobs();
     }
     let list = list_view(&state, &stored)?;
-    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), folder: stored.folder.clone(), flags, list, seal: o.seal, letter: letter::parse(&o.raw, images) })
+    let letter = letter::parse(&o.raw, images);
+    let (trust, setup) = {
+        let st = state.store()?;
+        let trust = match &o.seal.signature {
+            Some(crypt::Signature::Valid { fingerprint }) => crypt::trust(&st, &letter.from.addr, fingerprint),
+            _ => None,
+        };
+        // Перенос ключа — только письмо ящика самому себе (так велит Autocrypt).
+        let me = account.email.trim().to_lowercase();
+        let setup = yashik_core::setup::info(&o.raw).filter(|i| i.from == me && i.to.contains(&me)).map(|i| SetupView {
+            begin: i.begin,
+            own: st.get::<crypt::OwnKey>(crypt::KEY, &stored.account).ok().flatten().map(|k| crypt::pretty(&k.fingerprint)),
+        });
+        (trust, setup)
+    };
+    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), folder: stored.folder.clone(), flags, list, seal: o.seal, trust, setup, letter })
 }
 
 /// Письмо цепочки для экрана: кто, когда, начало текста; целиком его открывает `letter_open`.
@@ -502,12 +529,14 @@ fn crypt_for(state: &AppState, account: &Account, draft: &Draft, draft_only: boo
     Ok(Crypt { autocrypt, lock: Some(Lock { to, hidden, signer }) })
 }
 
-/// Можно ли зашифровать письмо этим получателям: есть ли свой ключ, у кого нет ключа, все ли просят шифровать.
+/// Можно ли зашифровать письмо этим получателям: есть ли свой ключ, у кого нет ключа, все ли просят шифровать,
+/// у кого ключ сменился после проверки при встрече.
 #[derive(Serialize)]
 pub struct KeysView {
     own: bool,
     missing: Vec<String>,
     mutual: bool,
+    changed: Vec<String>,
 }
 
 #[tauri::command]
@@ -518,6 +547,7 @@ pub fn compose_keys(state: State<'_, AppState>, account: String, to: String, cc:
     let email: Option<Account> = st.get(account::KIND, &id).map_err(err)?;
     let mine = email.map(|a| a.email).unwrap_or_default();
     let mut missing = Vec::new();
+    let mut changed = Vec::new();
     let mut mutual = true;
     let mut any = false;
     for list in [&to, &cc, &bcc] {
@@ -527,12 +557,17 @@ pub fn compose_keys(state: State<'_, AppState>, account: String, to: String, cc:
             }
             any = true;
             match crypt::peer(&st, &p.addr) {
-                Some((peer, _)) => mutual &= peer.mutual,
+                Some((peer, _)) => {
+                    mutual &= peer.mutual;
+                    if crypt::trust(&st, &peer.addr, &peer.fingerprint) == Some(crypt::Trust::Changed) {
+                        changed.push(p.addr);
+                    }
+                }
                 None => missing.push(p.addr),
             }
         }
     }
-    Ok(KeysView { own, missing, mutual: any && mutual })
+    Ok(KeysView { own, missing, mutual: any && mutual, changed })
 }
 
 /// Черновик, который заменяет новое письмо, был запланирован «отправить позже» — отменить: иначе другое

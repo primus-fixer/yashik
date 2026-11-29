@@ -8,8 +8,9 @@ const short = (fingerprint: string) =>
     .join(' ')
     .toUpperCase();
 
-/** Зашифровано ли письмо и чья на нём подпись — полосой под заголовком письма. */
-export default function SealBand({ seal }: { seal: Seal }) {
+/** Зашифровано ли письмо и чья на нём подпись — полосой под заголовком письма. `trust` — подтверждён ли ключ
+ *  отправителя при встрече (или сменился после проверки). */
+export default function SealBand({ seal, trust }: { seal: Seal; trust?: 'verified' | 'changed' | null }) {
   if (!seal.encrypted && !seal.signature) return null;
   if (seal.error)
     return (
@@ -21,16 +22,21 @@ export default function SealBand({ seal }: { seal: Seal }) {
       </div>
     );
   const sig = seal.signature;
+  const changed = sig?.kind === 'valid' && trust === 'changed';
   const signText =
     sig?.kind === 'valid'
-      ? `подпись проверена, ключ … ${short(sig.fingerprint)}`
+      ? trust === 'verified'
+        ? `подпись проверена, ключ … ${short(sig.fingerprint)} подтверждён при встрече`
+        : changed
+          ? `подпись проверена, но ключ отправителя … ${short(sig.fingerprint)} сменился после проверки при встрече — сверьте отпечатки заново (Настройки → Шифрование)`
+          : `подпись проверена, ключ … ${short(sig.fingerprint)}`
       : sig?.kind === 'unknown'
         ? 'подпись не проверить: ключа отправителя нет'
         : sig?.kind === 'bad'
           ? 'подпись не сходится — письмо могли изменить по дороге'
           : 'без подписи';
   return (
-    <div className={`letter-seal${sig?.kind === 'bad' ? ' warn' : ''}`}>
+    <div className={`letter-seal${sig?.kind === 'bad' || changed ? ' warn' : ''}`}>
       <Icon name={seal.encrypted ? 'lock' : 'check'} size={18} />
       <span className="small">
         <b>{seal.encrypted ? 'Зашифровано' : 'Подписано'}</b> · {signText}
