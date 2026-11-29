@@ -363,35 +363,50 @@ pub(crate) mod tests {
         let out = |cmd: &str, args: &[&str]| String::from_utf8_lossy(&Command::new(cmd).args(args).output().unwrap().stdout).trim().to_string();
         // От root Dovecot сам опускает права до своих пользователей; от обычного — всё под ним.
         let root = out("id", &["-u"]) == "0";
-        let (internal, login, group, mail_user) = if root {
+        let (internal, login, group, uid, gid) = if root {
             let _ = Command::new("chown").args(["-R", "dovecot:dovecot"]).arg(dir.join("mail")).arg(dir.join("home")).status();
-            ("dovecot".to_string(), "dovenull".to_string(), "dovecot".to_string(), "uid=dovecot gid=dovecot".to_string())
+            ("dovecot".to_string(), "dovenull".to_string(), "dovecot".to_string(), "dovecot".to_string(), "dovecot".to_string())
         } else {
             let user = out("id", &["-un"]);
-            let group = out("id", &["-gn"]);
-            let ids = format!("uid={} gid={}", out("id", &["-u"]), out("id", &["-g"]));
-            (user.clone(), user, group, ids)
+            (user.clone(), user, out("id", &["-gn"]), out("id", &["-u"]), out("id", &["-g"]))
         };
         let d = dir.display();
         std::fs::write(dir.join("passwd"), "test:{PLAIN}pass\n").unwrap();
-        std::fs::write(
-            dir.join("dovecot.conf"),
-            format!(
-                "base_dir = {d}/run\nstate_dir = {d}/state\nlog_path = {d}/dovecot.log\nprotocols = imap\nlisten = 127.0.0.1\nssl = no\n\
-disable_plaintext_auth = no\nauth_mechanisms = plain login\nmail_location = maildir:{d}/mail/%u\nfirst_valid_uid = 1\n\
+        // Настройки Dovecot 2.4 записываются иначе, чем 2.3: версия первой строкой, у баз — имена, другие названия.
+        let version = out(&bin, &["--version"]);
+        let version = version.split_whitespace().next().unwrap_or("2.3").to_string();
+        let new_syntax = version.split('.').take(2).map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>() >= vec![2, 4];
+        let common = format!(
+            "base_dir = {d}/run\nstate_dir = {d}/state\nlog_path = {d}/dovecot.log\nprotocols = imap\nlisten = 127.0.0.1\nssl = no\n\
+auth_mechanisms = plain login\nfirst_valid_uid = 1\n\
 default_internal_user = {internal}\ndefault_login_user = {login}\ndefault_internal_group = {group}\n\
-passdb {{\n  driver = passwd-file\n  args = scheme=PLAIN username_format=%u {d}/passwd\n}}\n\
-userdb {{\n  driver = static\n  args = {mail_user} home={d}/home/%u\n}}\n\
 service anvil {{\n  chroot =\n}}\n\
 service imap-login {{\n  chroot =\n  inet_listener imap {{\n    port = {port}\n  }}\n  inet_listener imaps {{\n    port = 0\n  }}\n}}\n"
-            ),
-        )
-        .unwrap();
-        let child = Command::new(bin).args(["-F", "-c"]).arg(dir.join("dovecot.conf")).spawn().expect("Dovecot не запустился");
-        let d = Dovecot { port, dir, child };
+        );
+        let conf = if new_syntax {
+            format!(
+                "dovecot_config_version = {version}\ndovecot_storage_version = {version}\n{common}\
+auth_allow_cleartext = yes\nmail_driver = maildir\nmail_path = {d}/mail/%{{user}}\n\
+passdb passwd-file {{\n  passwd_file_path = {d}/passwd\n}}\n\
+userdb static {{\n  fields {{\n    uid = {uid}\n    gid = {gid}\n    home = {d}/home/%{{user}}\n  }}\n}}\n"
+            )
+        } else {
+            format!(
+                "{common}disable_plaintext_auth = no\nmail_location = maildir:{d}/mail/%u\n\
+passdb {{\n  driver = passwd-file\n  args = scheme=PLAIN username_format=%u {d}/passwd\n}}\n\
+userdb {{\n  driver = static\n  args = uid={uid} gid={gid} home={d}/home/%u\n}}\n"
+            )
+        };
+        std::fs::write(dir.join("dovecot.conf"), conf).unwrap();
+        let child = Command::new(&bin).args(["-F", "-c"]).arg(dir.join("dovecot.conf")).spawn().expect("Dovecot не запустился");
+        let mut d = Dovecot { port, dir, child };
         for _ in 0..100 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 return Some(d);
+            }
+            if let Ok(Some(status)) = d.child.try_wait() {
+                let log = std::fs::read_to_string(d.dir.join("dovecot.log")).unwrap_or_default();
+                panic!("Dovecot {version} остановился ({status}); его журнал:\n{log}");
             }
             std::thread::sleep(Duration::from_millis(100));
         }
