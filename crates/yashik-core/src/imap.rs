@@ -334,6 +334,70 @@ pub(crate) mod tests {
         panic!("pymap не открыл порт {port}");
     }
 
+    /// Сервер Dovecot для проверок CONDSTORE (pymap его не умеет): ящик test / pass, письма — в папке.
+    /// Нет YASHIK_DOVECOT — проверка пропускается.
+    pub(crate) struct Dovecot {
+        pub(crate) port: u16,
+        dir: std::path::PathBuf,
+        child: Child,
+    }
+
+    impl Drop for Dovecot {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub(crate) fn dovecot() -> Option<Dovecot> {
+        let Ok(bin) = std::env::var("YASHIK_DOVECOT") else {
+            eprintln!("YASHIK_DOVECOT не задан — проверка с сервером Dovecot пропущена");
+            return None;
+        };
+        let port = free_port();
+        let dir = std::env::temp_dir().join(format!("yashik-dovecot-{}", crate::new_id().unwrap()));
+        for sub in ["run", "state", "mail", "home"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let out = |cmd: &str, args: &[&str]| String::from_utf8_lossy(&Command::new(cmd).args(args).output().unwrap().stdout).trim().to_string();
+        // От root Dovecot сам опускает права до своих пользователей; от обычного — всё под ним.
+        let root = out("id", &["-u"]) == "0";
+        let (internal, login, group, mail_user) = if root {
+            let _ = Command::new("chown").args(["-R", "dovecot:dovecot"]).arg(dir.join("mail")).arg(dir.join("home")).status();
+            ("dovecot".to_string(), "dovenull".to_string(), "dovecot".to_string(), "uid=dovecot gid=dovecot".to_string())
+        } else {
+            let user = out("id", &["-un"]);
+            let group = out("id", &["-gn"]);
+            let ids = format!("uid={} gid={}", out("id", &["-u"]), out("id", &["-g"]));
+            (user.clone(), user, group, ids)
+        };
+        let d = dir.display();
+        std::fs::write(dir.join("passwd"), "test:{PLAIN}pass\n").unwrap();
+        std::fs::write(
+            dir.join("dovecot.conf"),
+            format!(
+                "base_dir = {d}/run\nstate_dir = {d}/state\nlog_path = {d}/dovecot.log\nprotocols = imap\nlisten = 127.0.0.1\nssl = no\n\
+disable_plaintext_auth = no\nauth_mechanisms = plain login\nmail_location = maildir:{d}/mail/%u\nfirst_valid_uid = 1\n\
+default_internal_user = {internal}\ndefault_login_user = {login}\ndefault_internal_group = {group}\n\
+passdb {{\n  driver = passwd-file\n  args = scheme=PLAIN username_format=%u {d}/passwd\n}}\n\
+userdb {{\n  driver = static\n  args = {mail_user} home={d}/home/%u\n}}\n\
+service anvil {{\n  chroot =\n}}\n\
+service imap-login {{\n  chroot =\n  inet_listener imap {{\n    port = {port}\n  }}\n  inet_listener imaps {{\n    port = 0\n  }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        let child = Command::new(bin).args(["-F", "-c"]).arg(dir.join("dovecot.conf")).spawn().expect("Dovecot не запустился");
+        let d = Dovecot { port, dir, child };
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return Some(d);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("Dovecot не открыл порт {port}");
+    }
+
     pub(crate) fn demo(password: &str, server: Server) -> Account {
         Account {
             email: "demouser@example.com".into(),

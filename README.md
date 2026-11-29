@@ -42,13 +42,15 @@ cargo test
 cd app && npm run build
 ```
 
-Проверки почты ходят на настоящие серверы: IMAP — `pymap` с ящиком-образцом в памяти, SMTP — `aiosmtpd`,
-который складывает отправленные письма в папку. Без них эти проверки пропускаются; чтобы прогнать их,
-поставьте оба и укажите пути:
+Проверки почты ходят на настоящие серверы: IMAP — `pymap` с ящиком-образцом в памяти и Dovecot (для
+CONDSTORE, проверка сама запускает его на свободном порте), SMTP — `aiosmtpd`, который складывает
+отправленные письма в папку; шифрование проверяется ещё и с GnuPG (`gpg`). Без них эти проверки
+пропускаются; чтобы прогнать их, поставьте серверы и укажите пути:
 
 ```
 python3 -m venv /tmp/pymap && /tmp/pymap/bin/pip install pymap aiosmtpd
-YASHIK_PYMAP=/tmp/pymap/bin/pymap YASHIK_AIOSMTPD=/tmp/pymap/bin/python cargo test
+sudo apt install dovecot-imapd gnupg
+YASHIK_PYMAP=/tmp/pymap/bin/pymap YASHIK_AIOSMTPD=/tmp/pymap/bin/python YASHIK_DOVECOT=/usr/sbin/dovecot cargo test
 ```
 
 ## Сборки

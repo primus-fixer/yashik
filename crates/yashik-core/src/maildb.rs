@@ -68,6 +68,11 @@ pub fn migrate(db: &Connection) -> Result<()> {
     add_column(db, "one_click", "INTEGER NOT NULL DEFAULT 0")?;
     // Зашифрованное письмо: Claude его текста не видит, в списке — замок.
     add_column(db, "encrypted", "INTEGER NOT NULL DEFAULT 0")?;
+    // Состояние папки после проверки (CONDSTORE): без перемен — папку не перечитывать.
+    add_column_to(db, "mail_folder", "modseq", "INTEGER")?;
+    add_column_to(db, "mail_folder", "uidnext", "INTEGER")?;
+    add_column_to(db, "mail_folder", "total", "INTEGER")?;
+    add_column_to(db, "mail_folder", "scanned", "INTEGER")?;
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS mail_message_by_thread ON mail_message (thread);
         CREATE TABLE IF NOT EXISTS mail_ref (
@@ -114,9 +119,13 @@ pub fn migrate(db: &Connection) -> Result<()> {
 const SCHEMA: i64 = 4;
 
 fn add_column(db: &Connection, name: &str, decl: &str) -> Result<()> {
-    let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('mail_message') WHERE name = ?1")?.exists([name])?;
+    add_column_to(db, "mail_message", name, decl)
+}
+
+fn add_column_to(db: &Connection, table: &str, name: &str, decl: &str) -> Result<()> {
+    let has: bool = db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([name])?;
     if !has {
-        db.execute_batch(&format!("ALTER TABLE mail_message ADD COLUMN {name} {decl}"))?;
+        db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {decl}"))?;
     }
     Ok(())
 }
@@ -210,8 +219,37 @@ pub fn uidvalidity(db: &Connection, account: &str, folder: &str) -> Result<Optio
 pub fn reset_folder(db: &mut Connection, account: &str, folder: &str, uidvalidity: u32) -> Result<()> {
     let tx = db.transaction()?;
     drop_messages(&tx, account, folder)?;
-    tx.execute("UPDATE mail_folder SET uidvalidity = ?3 WHERE account = ?1 AND name = ?2", params![account, folder, uidvalidity])?;
+    tx.execute(
+        "UPDATE mail_folder SET uidvalidity = ?3, modseq = NULL, uidnext = NULL, total = NULL, scanned = NULL WHERE account = ?1 AND name = ?2",
+        params![account, folder, uidvalidity],
+    )?;
     tx.commit()
+}
+
+/// Папка на сервере, как её видели при проверке: HIGHESTMODSEQ (CONDSTORE), UIDNEXT, сколько писем и когда
+/// её перечитывали целиком.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderState {
+    pub modseq: Option<u64>,
+    pub uidnext: Option<u32>,
+    pub total: Option<u32>,
+    pub scanned: Option<i64>,
+}
+
+pub fn folder_state(db: &Connection, account: &str, folder: &str) -> Result<FolderState> {
+    db.query_row("SELECT modseq, uidnext, total, scanned FROM mail_folder WHERE account = ?1 AND name = ?2", params![account, folder], |r| {
+        Ok(FolderState { modseq: r.get::<_, Option<i64>>(0)?.map(|v| v as u64), uidnext: r.get(1)?, total: r.get(2)?, scanned: r.get(3)? })
+    })
+    .optional()
+    .map(Option::unwrap_or_default)
+}
+
+pub fn set_folder_state(db: &Connection, account: &str, folder: &str, st: &FolderState) -> Result<()> {
+    db.execute(
+        "UPDATE mail_folder SET modseq = ?3, uidnext = ?4, total = ?5, scanned = ?6 WHERE account = ?1 AND name = ?2",
+        params![account, folder, st.modseq.map(|v| v as i64), st.uidnext, st.total, st.scanned],
+    )?;
+    Ok(())
 }
 
 fn drop_messages(tx: &Connection, account: &str, folder: &str) -> Result<()> {
