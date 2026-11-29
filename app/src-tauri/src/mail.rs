@@ -135,6 +135,11 @@ impl Mail {
         Mail { wake: tokio::sync::Notify::new(), status: Mutex::new(Status::default()) }
     }
 
+    /// Проверить почту сейчас — после отправки, удаления, сохранения черновика.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
     fn update(&self, app: &AppHandle, f: impl FnOnce(&mut Status)) {
         let now = {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());

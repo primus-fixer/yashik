@@ -29,11 +29,13 @@ type Props = {
   onConnect: () => void;
   /** Папка открыта из списка «Папки» на телефоне: сверху «Назад». */
   onBack?: () => void;
+  /** Открыть письмо (черновик — продолжить). */
+  onOpen: (row: MessageRow, role: string) => void;
   toast: (text: string) => void;
 };
 
 /** Папка: заголовок, под ним поиск по почте, ниже письма всех ящиков, новые сверху. */
-export default function Folder({ id, synced, accounts, mail, mailRev, onConnect, onBack, toast }: Props) {
+export default function Folder({ id, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast }: Props) {
   const f = folder(id);
   const [query, setQuery] = useState('');
   const [q, setQ] = useState('');
@@ -141,7 +143,7 @@ export default function Folder({ id, synced, accounts, mail, mailRev, onConnect,
           {switched && <p className="small muted">По «{q}» ничего нет — показаны письма по «{switched}»: похоже, запрос набран в другой раскладке.</p>}
           <div className="mail-list">
             {rows.map((r) => (
-              <button key={r.id} type="button" className={`mail-row${r.flags.seen ? '' : ' unread'}`} onClick={() => toast('Письмо откроется в следующей версии «Ящика»')}>
+              <button key={r.id} type="button" className={`mail-row${r.flags.seen ? '' : ' unread'}`} onClick={() => onOpen(r, f.role)}>
                 <span className="mail-dot" aria-label={r.flags.seen ? undefined : 'не прочитано'} />
                 <span className="lines">
                   <span className="title">{r.who || 'без адреса'}</span>

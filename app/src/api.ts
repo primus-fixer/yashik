@@ -39,6 +39,46 @@ export type MessagePage = { rows: MessageRow[]; switched: string | null };
 /** Где искать письма: общая папка всех ящиков или папка одного ящика. */
 export type Place = { kind: 'role'; role: string } | { kind: 'folder'; account: string; name: string };
 
+/** Человек в письме. */
+export type Person = { name: string; addr: string };
+
+/** Открытое письмо. */
+export type LetterView = {
+  id: number;
+  account: string;
+  role: string;
+  flags: { seen: boolean; flagged: boolean; answered: boolean };
+  subject: string;
+  from: Person;
+  to: Person[];
+  cc: Person[];
+  bcc: Person[];
+  reply_to: Person[];
+  date: number;
+  date_text: string;
+  message_id: string | null;
+  references: string[];
+  text: string;
+  html: string | null;
+  images_blocked: boolean;
+  attachments: { index: number; name: string; mime: string; size: number }[];
+};
+
+/** Письмо в работе: адреса — строкой через запятую. */
+export type Draft = {
+  account: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  body: string;
+  in_reply_to: string | null;
+  references: string[];
+  forward: number | null;
+  answers: number | null;
+  replaces: number | null;
+};
+
 /** Загрузка писем — приходит и событием «mail». */
 export type MailStatus = {
   running: boolean;
@@ -68,6 +108,19 @@ const real = {
   mailStatus: () => call<MailStatus>('mail_status'),
   mailSyncNow: () => call<void>('mail_sync_now'),
   onMail: async (listener: (st: MailStatus) => void) => (await import('@tauri-apps/api/event')).listen<MailStatus>('mail', (ev) => listener(ev.payload)),
+  // Письмо: открыть, ссылки, вложения, удалить, отметки.
+  letterOpen: (id: number, images: boolean) => call<LetterView>('letter_open', { id, images }),
+  letterLink: (url: string) => call<void>('letter_link', { url }),
+  attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
+  letterDelete: (id: number) => call<void>('letter_delete', { id }),
+  letterFlag: (id: number, flag: 'seen' | 'flagged', on: boolean) => call<LetterView['flags']>('letter_flag', { id, flag, on }),
+  // Новое письмо, ответ, пересылка, черновик.
+  composeNew: () => call<Draft>('compose_new'),
+  composeReply: (id: number, mode: 'reply' | 'all' | 'forward') => call<Draft>('compose_reply', { id, mode }),
+  composeDraft: (id: number) => call<Draft>('compose_draft', { id }),
+  composeSend: (draft: Draft) => call<void>('compose_send', { draft }),
+  composeSave: (draft: Draft) => call<void>('compose_save', { draft }),
+  contacts: (prefix: string) => call<Person[]>('contacts', { prefix }),
 };
 
 export type Api = typeof real;

@@ -1,0 +1,119 @@
+//! Действия с письмами на сервере: открыть целиком, поставить или снять отметку, положить письмо в папку,
+//! удалить, найти по Message-ID. Каждое действие — короткий сеанс IMAP.
+
+use crate::account::{Account, Server};
+use crate::imap::{self, timed, Error};
+use async_imap::Session;
+use futures::TryStreamExt;
+use std::fmt::Debug;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// Сеанс с ящиком: соединение по TLS и вход.
+pub async fn session(account: &Account) -> Result<Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>, Error> {
+    let client = imap::connect(&account.imap, imap::mozilla_roots()).await?;
+    imap::login(client, account, &account.imap).await
+}
+
+/// Закончить сеанс; ответ сервера не важен.
+pub async fn logout<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(mut s: Session<S>) {
+    let _ = tokio::time::timeout(imap::WAIT, s.logout()).await;
+}
+
+fn failed(server: &Server, what: &str) -> impl FnOnce(async_imap::error::Error) -> Error {
+    let text = format!("{}: {what}", server.host);
+    move |e| Error::Other(format!("{text} ({e})"))
+}
+
+/// Письмо целиком. Отметку «прочитано» не ставит — это [`set_flag`].
+pub async fn fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, uid: u32) -> Result<Vec<u8>, Error> {
+    timed(server, s.examine(folder), failed(server, "папка не открылась")).await?;
+    let fetches = timed(server, async { s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await?.try_collect::<Vec<_>>().await }, failed(server, "письмо не загрузилось")).await?;
+    fetches.iter().find_map(|f| f.body().map(<[u8]>::to_vec)).ok_or_else(|| Error::Other("Письма на сервере уже нет — возможно, его удалили или перенесли.".to_string()))
+}
+
+/// Поставить или снять отметку: `\Seen`, `\Flagged`, `\Answered`, `\Deleted`.
+pub async fn set_flag<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, uid: u32, flag: &str, on: bool) -> Result<(), Error> {
+    timed(server, s.select(folder), failed(server, "папка не открылась")).await?;
+    let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
+    timed(server, async { s.uid_store(uid.to_string(), &query).await?.try_collect::<Vec<_>>().await }, failed(server, "отметка не поставилась")).await?;
+    Ok(())
+}
+
+/// Положить письмо в папку (черновик — в «Черновики», копию отправленного — в «Отправленные»).
+pub async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, flags: &str, raw: &[u8]) -> Result<(), Error> {
+    timed(server, s.append(folder, Some(flags), None, raw), failed(server, "письмо не сохранилось в папке")).await
+}
+
+/// Стереть письмо из папки насовсем.
+pub async fn expunge<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, uid: u32) -> Result<(), Error> {
+    set_flag(s, server, folder, uid, "\\Deleted", true).await?;
+    let uidplus = timed(server, s.capabilities(), failed(server, "нет ответа")).await?.has_str("UIDPLUS");
+    if uidplus {
+        timed(server, async { s.uid_expunge(uid.to_string()).await?.try_collect::<Vec<_>>().await }, failed(server, "письмо не удалилось")).await?;
+    } else {
+        timed(server, async { s.expunge().await?.try_collect::<Vec<_>>().await }, failed(server, "письмо не удалилось")).await?;
+    }
+    Ok(())
+}
+
+/// Перенести письмо в другую папку: MOVE, если сервер умеет, иначе копия и удаление.
+pub async fn move_to<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, uid: u32, to: &str) -> Result<(), Error> {
+    timed(server, s.select(folder), failed(server, "папка не открылась")).await?;
+    let can_move = timed(server, s.capabilities(), failed(server, "нет ответа")).await?.has_str("MOVE");
+    if can_move {
+        timed(server, s.uid_mv(uid.to_string(), to), failed(server, "письмо не перенеслось")).await
+    } else {
+        timed(server, s.uid_copy(uid.to_string(), to), failed(server, "письмо не скопировалось")).await?;
+        expunge(s, server, folder, uid).await
+    }
+}
+
+/// Есть ли в папке письмо с таким Message-ID (без угловых скобок).
+pub async fn has_message_id<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(s: &mut Session<S>, server: &Server, folder: &str, message_id: &str) -> Result<bool, Error> {
+    timed(server, s.examine(folder), failed(server, "папка не открылась")).await?;
+    let id = message_id.replace(['"', '\\', '\r', '\n'], "");
+    let found = timed(server, s.uid_search(format!("HEADER Message-ID \"{id}\"")), failed(server, "поиск не удался")).await?;
+    Ok(!found.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imap::tests::{demo, pymap, rt};
+    use tokio::net::TcpStream;
+
+    #[test]
+    fn open_mark_append_find_move_and_delete() {
+        let Some(p) = pymap() else { return };
+        let server = Server::new("127.0.0.1", p.port);
+        let account = demo("demopass", server.clone());
+        rt().block_on(async {
+            let tcp = TcpStream::connect(("127.0.0.1", p.port)).await.unwrap();
+            let mut s = imap::login(async_imap::Client::new(tcp), &account, &server).await.unwrap();
+
+            let raw = fetch(&mut s, &server, "INBOX", 103).await.unwrap();
+            assert!(String::from_utf8_lossy(&raw).contains("Important notice"));
+            assert!(fetch(&mut s, &server, "INBOX", 999).await.is_err());
+
+            set_flag(&mut s, &server, "INBOX", 103, "\\Seen", true).await.unwrap();
+            let flags = s.uid_fetch("103", "FLAGS").await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            assert!(flags[0].flags().any(|f| f == async_imap::types::Flag::Seen));
+
+            let draft = b"From: demouser@example.com\r\nSubject: draft\r\nMessage-ID: <d1@example.com>\r\n\r\nhi\r\n";
+            append(&mut s, &server, "Sent", "(\\Seen \\Draft)", draft).await.unwrap();
+            assert!(has_message_id(&mut s, &server, "Sent", "d1@example.com").await.unwrap());
+            assert!(!has_message_id(&mut s, &server, "Sent", "nope@example.com").await.unwrap());
+
+            // Перенести письмо в другую папку и стереть его там («Корзина» у образца pymap только для чтения).
+            s.select("Sent").await.unwrap();
+            let uid = *s.uid_search("HEADER Message-ID \"d1@example.com\"").await.unwrap().iter().next().unwrap();
+            move_to(&mut s, &server, "Sent", uid, "INBOX").await.unwrap();
+            assert!(!has_message_id(&mut s, &server, "Sent", "d1@example.com").await.unwrap());
+            assert!(has_message_id(&mut s, &server, "INBOX", "d1@example.com").await.unwrap());
+            s.select("INBOX").await.unwrap();
+            let uid = *s.uid_search("HEADER Message-ID \"d1@example.com\"").await.unwrap().iter().next().unwrap();
+            expunge(&mut s, &server, "INBOX", uid).await.unwrap();
+            assert!(!has_message_id(&mut s, &server, "INBOX", "d1@example.com").await.unwrap());
+        });
+    }
+}

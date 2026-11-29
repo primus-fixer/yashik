@@ -14,10 +14,16 @@ pub use kit_core::store::{Event, EventBody, Store};
 pub mod account;
 /// IMAP: вход в ящик и его папки.
 pub mod imap;
+/// Новое письмо, ответ, пересылка, черновик и отправка.
+pub mod compose;
+/// Открытое письмо: текст, безопасный HTML, вложения.
+pub mod letter;
 /// Письма в базе: папки, заголовки, указатель поиска.
 pub mod maildb;
 /// Загрузка ящика с сервера.
 pub mod mailsync;
+/// Действия с письмами на сервере.
+pub mod remote;
 /// Поиск по почте: словоформы, транслит, раскладка.
 pub mod search;
 

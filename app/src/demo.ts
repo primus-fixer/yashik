@@ -1,6 +1,6 @@
 // Демо в браузере (`npm run dev`): те же команды, что у приложения, но в памяти — для разработки экранов
 // без Tauri. Связи по Wi-Fi и облака здесь нет: разделы показывают, как они выглядят.
-import type { AccountView, Api, LockStatus, MessageRow } from './api';
+import type { AccountView, Api, Draft, LetterView, LockStatus, MessageRow } from './api';
 import { providerOf } from './providers';
 import type { CloudStatus, LanView } from '@primus-fixer/kit/ui';
 
@@ -187,4 +187,59 @@ export const demo: Api = {
   mailStatus: async () => ({ running: false, progress: null, last: now(), new: 0, errors: [] }),
   mailSyncNow: async () => undefined,
   onMail: quiet,
+  letterOpen: async (id, images) => {
+    const r = sample().find((x) => x.id === id);
+    if (!r) throw 'Письма нет';
+    const html =
+      id === 1
+        ? `<p>Добрый день!</p><p>Во вложении — <b>отчёт за ноябрь</b>. Итоги — в таблице:</p><table border="1" cellpadding="6"><tr><td>Выручка</td><td>1,2 млн</td></tr></table>${images ? '<img src="https://placehold.co/240x60/png" alt="">' : ''}<p>С уважением,<br>Андрей</p>`
+        : null;
+    const letter: LetterView = {
+      id,
+      account: accounts[0]?.email ?? '',
+      role: r.folder,
+      flags: { ...r.flags, seen: true },
+      subject: r.subject,
+      from: { name: r.who, addr: 'demo@example.com' },
+      to: [{ name: 'Вы', addr: accounts[0]?.email ?? 'me@example.com' }],
+      cc: [],
+      bcc: [],
+      reply_to: [],
+      date: r.date,
+      date_text: new Date(r.date * 1000).toLocaleString('ru-RU'),
+      message_id: `demo-${id}@example.com`,
+      references: [],
+      text: 'Добрый день!\n\nПисьмо-образец демо: в приложении здесь будет текст настоящего письма — https://example.com\n\nС уважением,\n' + r.who,
+      html,
+      images_blocked: id === 1 && !images,
+      attachments: r.attachments ? [{ index: 0, name: 'отчёт.pdf', mime: 'application/pdf', size: 184_320 }] : [],
+    };
+    return letter;
+  },
+  letterLink: async () => undefined,
+  attachmentSave: async () => 'Загрузки/отчёт.pdf',
+  letterDelete: async () => undefined,
+  letterFlag: async (_id, flag, on) => ({ seen: true, flagged: flag === 'flagged' ? on : false, answered: false }),
+  composeNew: async () => blank(),
+  composeReply: async (id, mode) => {
+    const r = sample().find((x) => x.id === id);
+    const fwd = mode === 'forward';
+    return { ...blank(), to: fwd ? '' : `${r?.who ?? ''} <demo@example.com>`, subject: `${fwd ? 'Fwd' : 'Re'}: ${r?.subject ?? ''}`, body: `\n\n${r?.who ?? ''} пишет:\n> Письмо-образец демо`, forward: fwd ? id : null, answers: fwd ? null : id };
+  },
+  composeDraft: async (id) => ({ ...blank(), subject: sample().find((x) => x.id === id)?.subject ?? '', replaces: id }),
+  composeSend: async (d) => {
+    if (!d.to.trim() && !d.cc.trim() && !d.bcc.trim()) throw 'Кому отправить? Впишите адрес';
+  },
+  composeSave: async () => undefined,
+  contacts: async (prefix) => {
+    const p = prefix.toLowerCase();
+    return [
+      { name: 'Андрей Щукин', addr: 'shchukin@example.com' },
+      { name: 'Юлия Петрова', addr: 'julia@example.com' },
+    ].filter((c) => c.name.toLowerCase().includes(p) || c.addr.includes(p));
+  },
 };
+
+function blank(): Draft {
+  return { account: accounts[0]?.id ?? '', to: '', cc: '', bcc: '', subject: '', body: '', in_reply_to: null, references: [], forward: null, answers: null, replaces: null };
+}

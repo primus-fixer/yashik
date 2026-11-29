@@ -12,6 +12,7 @@ use tauri::{Manager, State};
 
 mod cloud;
 mod lan;
+mod letters;
 mod mail;
 mod names;
 
@@ -230,6 +231,17 @@ pub fn run() {
             mail::mail_sync_now,
             mail::messages,
             mail::unread,
+            letters::letter_open,
+            letters::letter_link,
+            letters::attachment_save,
+            letters::letter_delete,
+            letters::letter_flag,
+            letters::compose_new,
+            letters::compose_reply,
+            letters::compose_draft,
+            letters::compose_send,
+            letters::compose_save,
+            letters::contacts,
             about,
         ])
         .run(tauri::generate_context!())

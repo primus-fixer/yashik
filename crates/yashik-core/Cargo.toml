@@ -23,6 +23,12 @@ base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 # Разбор писем: заголовки в RFC 2047, старые кодировки (KOI8-R, windows-1251), MIME.
 mail-parser = { version = "0.11", features = ["full_encoding"] }
+# Безопасный HTML писем: без скриптов, форм и внешних загрузок.
+ammonia = "4"
+# Новое письмо: сборка по RFC 5322 (имена и тема в RFC 2047, вложения).
+mail-builder = "0.4"
+# Новое письмо и отправка: SMTP через TLS сразу (порт 465), rustls с ring, корни Mozilla.
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
 # Свои таблицы писем в базе kit (та же библиотека и версия, что у kit-core).
 rusqlite = { version = "0.42", default-features = false }
 
