@@ -14,6 +14,8 @@ mod cloud;
 mod lan;
 mod archive;
 mod claude;
+#[cfg(target_os = "android")]
+mod android_bg;
 mod background;
 mod keys;
 mod texts;
@@ -84,6 +86,20 @@ fn device_name() -> String {
 #[derive(Serialize, Deserialize)]
 struct Identity {
     id: String,
+}
+
+/// Открыть базу, которую уже создало приложение, — для работы без окна (службы почты на Android в своём
+/// процессе). Ничего не создаёт: нет базы, номера устройства или ключа — ошибка.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn open_existing(dir: &Path) -> Res<Store> {
+    let db = dir.join("yashik.db");
+    if !db.exists() {
+        return Err("базы ещё нет: «Ящик» не открывали".into());
+    }
+    let me: Identity = serde_json::from_str(&std::fs::read_to_string(dir.join("device.json")).map_err(err)?).map_err(err)?;
+    let key = read_secret(dir, "key")?.ok_or("нет ключа базы")?;
+    let key = <[u8; 32]>::try_from(key.as_slice()).map_err(|_| "ключ базы повреждён".to_string())?;
+    yashik_core::open(&db, &key, &me.id)
 }
 
 fn load_identity(dir: &Path) -> Res<Identity> {
@@ -182,6 +198,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_yashik_mail::init())
         .setup(|app| {
             letters::clean_opened(app.handle());
             let dir = app.path().app_data_dir()?;
@@ -213,6 +230,12 @@ pub fn run() {
             // Коннектор для приложения Claude — после того как база открыта.
             #[cfg(desktop)]
             claude::start(app.handle().clone(), dir.clone());
+            // Почта в фоне на телефоне — как настроили (служба могла остановиться: телефон перезапускали,
+            // «Ящик» обновили или закрыли из списка недавних).
+            #[cfg(mobile)]
+            if let Err(e) = background::apply_mode(app.handle()) {
+                eprintln!("почта в фоне: {e}");
+            }
             // Значок в трее. Не вышло (на компьютере нет области значков; в Linux без libayatana-appindicator
             // библиотека значков падает, а не возвращает ошибку) — «Ящик» работает и без него.
             #[cfg(desktop)]
@@ -226,7 +249,7 @@ pub fn run() {
             if std::env::args().any(|a| a == "--hidden") && background::keep_running(app.handle()) {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
-                    background::on_focus(false);
+                    background::on_focus(app.handle(), false);
                 }
             }
             Ok(())
@@ -235,13 +258,13 @@ pub fn run() {
             // Свернули или вернулись: через 5 минут в фоне — блокировка (с PIN-кодом).
             tauri::WindowEvent::Focused(focused) => {
                 guard::on_focus(window.app_handle(), *focused);
-                background::on_focus(*focused);
+                background::on_focus(window.app_handle(), *focused);
             }
             // Закрыли окно, а «Ящик» работает в фоне — спрятать в трей: почта проверяется дальше.
             tauri::WindowEvent::CloseRequested { api, .. } if background::keep_running(window.app_handle()) => {
                 api.prevent_close();
                 let _ = window.hide();
-                background::on_focus(false);
+                background::on_focus(window.app_handle(), false);
                 background::hidden_to_tray(window.app_handle());
             }
             _ => {}

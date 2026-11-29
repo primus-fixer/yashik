@@ -1,6 +1,15 @@
 import { useEffect, useState } from 'react';
-import { api, message, type Background } from '../api';
-import { Cut } from '../ui';
+import { api, message, type Background, type BgMode } from '../api';
+import { Cut, Seg } from '../ui';
+
+/** Что значит каждый режим проверки почты в фоне на телефоне. */
+const MODE_HINT: Record<BgMode, string> = {
+  open: 'Новые письма — пока «Ящик» открыт или свёрнут недавно. Батарея не тратится.',
+  every15:
+    'Раз в 15 минут «Ящик» сам проверяет «Входящие» и сообщает о новых письмах. Во сне телефона Android откладывает проверки — бывает, на час-другой.',
+  instant:
+    '«Ящик» держит связь с почтой и сообщает о письме через несколько секунд. Android требует для этого значок в шторке «Ящик ждёт новые письма» — его можно скрыть в настройках уведомлений Android. Связь почти не тратит батарею; если телефон закрывает «Ящик» в фоне, разрешите ему работать без ограничений в настройках батареи.',
+};
 
 /** Уведомления о новых письмах и — на компьютере — работа в фоне (значок в трее). У каждого устройства свои. */
 export default function BackgroundSection({ toast }: { toast: (text: string) => void }) {
@@ -11,7 +20,7 @@ export default function BackgroundSection({ toast }: { toast: (text: string) => 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const set = (change: { notify?: boolean; tray?: boolean; autostart?: boolean }) => api.backgroundSet(change).then(setB, (e) => toast(message(e)));
+  const set = (change: { notify?: boolean; tray?: boolean; autostart?: boolean; mode?: BgMode }) => api.backgroundSet(change).then(setB, (e) => toast(message(e)));
 
   return (
     <Cut id="background" title="Уведомления" hint={b ? (b.notify ? 'включены' : 'выключены') : undefined}>
@@ -42,7 +51,24 @@ export default function BackgroundSection({ toast }: { toast: (text: string) => 
           </span>
         </label>
       )}
-      {b?.tray == null && <p className="small muted">На телефоне уведомления приходят, пока «Ящик» открыт или работает свёрнутым; мгновенные уведомления в фоне — в следующей версии.</p>}
+      {b?.mode != null && (
+        <div className="stack-s">
+          <span className="label">Проверять почту, когда «Ящик» закрыт</span>
+          <Seg
+            cols
+            small
+            label="Проверять почту, когда «Ящик» закрыт"
+            value={b.mode}
+            options={[
+              ['open', 'Нет'],
+              ['every15', 'Раз в 15 минут'],
+              ['instant', 'Сразу'],
+            ]}
+            onChange={(mode: BgMode) => set({ mode })}
+          />
+          <p className="small muted">{MODE_HINT[b.mode]}</p>
+        </div>
+      )}
     </Cut>
   );
 }

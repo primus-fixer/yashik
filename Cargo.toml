@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/yashik-core", "app/src-tauri"]
+members = ["crates/yashik-core", "app/src-tauri", "app/src-tauri/plugins/mail-bg"]
 
 [workspace.package]
 version = "0.1.0"

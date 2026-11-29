@@ -53,7 +53,9 @@ export type Later = { account: string; message_id: string; at: number; device: s
 export type Plans = { snoozes: Snooze[]; laters: Later[] };
 
 /** Работа в фоне: уведомления о новых письмах; tray и autostart — только на компьютере (иначе null). */
-export type Background = { notify: boolean; tray: boolean | null; autostart: boolean | null };
+/** Проверка почты, когда «Ящик» закрыт (только телефон): только открытым, раз в 15 минут, сразу (служба). */
+export type BgMode = 'open' | 'every15' | 'instant';
+export type Background = { notify: boolean; tray: boolean | null; autostart: boolean | null; mode?: BgMode | null };
 
 /** Ход долгой работы (загрузка писем, архив): папка, сколько сделано из скольких. */
 export type Progress = { account: string; folder: string; done: number; total: number; bodies: boolean };
@@ -257,7 +259,7 @@ const real = {
   archiveRestore: (account: string, path: string, password: string) => call<Restored>('archive_restore', { account, path, password }),
   archiveReveal: (path: string) => call<void>('archive_reveal', { path }),
   onArchive: async (listener: (p: Progress) => void) => (await import('@tauri-apps/api/event')).listen<Progress>('archive', (ev) => listener(ev.payload)),
-  backgroundSet: (change: { notify?: boolean; tray?: boolean; autostart?: boolean }) => call<Background>('background_set', change),
+  backgroundSet: (change: { notify?: boolean; tray?: boolean; autostart?: boolean; mode?: BgMode }) => call<Background>('background_set', change),
   letterLink: (url: string) => call<void>('letter_link', { url }),
   letterUnsubscribe: (id: number) => call<Unsubscribed>('letter_unsubscribe', { id }),
   /** Действие с письмами: в списке папки (place) строка — вся цепочка в этом месте. Возвращает, сколько писем затронуто. */
