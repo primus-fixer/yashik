@@ -74,11 +74,13 @@ async fn check(store: &Mutex<Store>, only: Option<&str>) {
     }
 }
 
-/// Уведомление о новых письмах, если есть что сказать (окно «Ящика» на виду — молчим).
+/// Уведомление о новых письмах, если есть что сказать (окно «Ящика» на виду — молчим). С PIN-кодом
+/// «Ящик» вне экрана заблокирован — тогда только «Новое письмо», без отправителя и темы.
 fn notice(store: &Mutex<Store>) -> String {
     let st = lock(store);
     let quiet = background::front_recent(&st);
-    background::notice(&st, quiet).map(|(title, body)| serde_json::json!({ "title": title, "body": body }).to_string()).unwrap_or_default()
+    let private = st.meta(kit_core::pin::META_HASH).ok().flatten().is_some_and(|h| !h.is_empty());
+    background::notice(&st, quiet, private).map(|(title, body)| serde_json::json!({ "title": title, "body": body }).to_string()).unwrap_or_default()
 }
 
 fn check_once(dir: &Path) -> String {
