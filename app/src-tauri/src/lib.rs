@@ -13,6 +13,7 @@ use tauri::{Manager, State};
 mod cloud;
 mod lan;
 mod archive;
+mod backup;
 mod claude;
 #[cfg(target_os = "android")]
 mod android_bg;
@@ -210,6 +211,8 @@ pub fn run() {
             letters::clean_opened(app.handle());
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            // Файлы копий, загруженные для восстановления и брошенные на полпути.
+            backup::clean_uploads(&dir);
             let db = dir.join("yashik.db");
             let me = load_identity(&dir)?;
             let key = load_key(&dir, &db)?;
@@ -234,6 +237,8 @@ pub fn run() {
             lan::start(app.handle().clone());
             cloud::start(app.handle().clone());
             mail::start(app.handle().clone());
+            // Автокопии на компьютере — раз в день или в неделю, как настроили.
+            backup::start_auto(app.handle().clone());
             // Коннектор для приложения Claude — после того как база открыта.
             #[cfg(desktop)]
             claude::start(app.handle().clone(), dir.clone());
@@ -333,6 +338,16 @@ pub fn run() {
             archive::archive_info,
             archive::archive_restore,
             archive::archive_reveal,
+            backup::backup_status,
+            backup::backup_password,
+            backup::backup_every,
+            backup::backup_dir,
+            backup::backup_pick_dir,
+            backup::backup_now,
+            backup::backup_upload,
+            backup::backup_inspect,
+            backup::backup_restore,
+            backup::backup_discard,
             background::background_set,
             letters::letter_link,
             letters::letter_unsubscribe,

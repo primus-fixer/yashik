@@ -12,7 +12,7 @@ pub type Sky = kit_tauri::cloud::Sky<Store>;
 
 /// Где что лежит. Менять нельзя: вход в облако на устройствах пропадёт.
 pub fn settings() -> kit_tauri::cloud::Settings {
-    kit_tauri::cloud::Settings { cloud: &yashik_core::CLOUD, backup: &yashik_core::BACKUP, keys: &crate::names::KEYS, secret: "cloud.password", backup_key: "backup.key" }
+    kit_tauri::cloud::Settings { cloud: &yashik_core::CLOUD, backup: &yashik_core::BACKUP, keys: &crate::names::KEYS, secret: "cloud.password", backup_key: crate::backup::META_KEY }
 }
 
 /// Обмен в фоне.

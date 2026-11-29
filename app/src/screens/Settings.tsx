@@ -13,6 +13,7 @@ import ListsSection from './Lists';
 import CryptoSection from './Crypto';
 import TextsSection from './Texts';
 import ArchiveSection from './Archive';
+import BackupSection from './Backup';
 import ClaudeSection from './Claude';
 import WifiSection from './Wifi';
 
@@ -114,9 +115,11 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
 
       <CloudSection />
 
+      <BackupSection toast={nav.toast} onRestored={onSynced} />
+
       <Cut id="data" title="Данные">
         <p className="small muted">
-          Ящики и пароли — в зашифрованной базе на устройстве{about ? `; ${METHOD[about.key_method] ?? about.key_method}` : ''}. На другие ваши устройства они уходят только по Wi-Fi или через облако — зашифрованными.
+          Ящики и пароли — в зашифрованной базе на устройстве{about ? `; ${METHOD[about.key_method] ?? about.key_method}` : ''}. На другие ваши устройства они уходят только по Wi-Fi или через облако, а в файл — резервной копией; везде — зашифрованными.
         </p>
         {!inApp && <p className="small warn-text">Это демо в браузере: изменения пропадут после перезагрузки.</p>}
       </Cut>

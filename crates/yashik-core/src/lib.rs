@@ -14,6 +14,7 @@ pub use kit_core::store::{Event, EventBody, Store};
 pub mod account;
 pub mod archive;
 pub mod autoconfig;
+pub mod backup;
 /// IMAP: вход в ящик и его папки.
 pub mod idle;
 pub mod imap;
@@ -44,7 +45,8 @@ pub const NAMES: kit_core::AppNames = kit_core::AppNames { id: "yashik", name: "
 /// Версия — уходит другим устройствам при обмене.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Вложения записей. Пока их нет; появятся — их тип, предел и поля со ссылками задаются здесь.
+/// Вложения записей. Пока их нет; появятся — их тип, предел и поля со ссылками задаются здесь, а в резервную
+/// копию их нужно добавить (`backup::snapshot`).
 pub static BLOBS: kit_core::store::Blobs = kit_core::store::NO_BLOBS;
 
 /// Обмен записями между устройствами: версия; больших файлов кусками нет.
