@@ -42,3 +42,5 @@ tauri-plugin-barcode-scanner = "2"
 tauri-plugin-single-instance = "2"
 # «Запускаться вместе с компьютером» — сразу в трей (как в «Кармане»).
 tauri-plugin-autostart = "2"
+# Выбрать архив ящика для проверки и восстановления.
+tauri-plugin-dialog = "2"

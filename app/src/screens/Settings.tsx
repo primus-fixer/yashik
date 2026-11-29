@@ -8,6 +8,7 @@ import CloudSection from './Cloud';
 import SecuritySection, { type Security } from './Security';
 import StorageSection from './Storage';
 import BackgroundSection from './Background';
+import ArchiveSection from './Archive';
 import WifiSection from './Wifi';
 
 type Props = {
@@ -52,6 +53,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
       <BackgroundSection toast={nav.toast} />
 
       <StorageSection toast={nav.toast} synced={synced} />
+
+      <ArchiveSection toast={nav.toast} synced={synced} />
 
       <Cut id="look" title="Вид" hint={`${SCHEMES[scheme]?.name ?? ''}, ${mode === 'dark' ? 'тёмная' : mode === 'light' ? 'светлая' : 'как в системе'}`}>
         <div className="schemes" role="group" aria-label="Расцветка">

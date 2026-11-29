@@ -12,6 +12,7 @@ pub use kit_core::store::{Event, EventBody, Store};
 
 /// Ящики: адрес, сервер, вход.
 pub mod account;
+pub mod archive;
 pub mod autoconfig;
 /// IMAP: вход в ящик и его папки.
 pub mod imap;
