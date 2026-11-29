@@ -119,8 +119,8 @@ fn dir_of(title: &str) -> String {
     title.split('/').map(segment).collect::<Vec<_>>().join("/")
 }
 
-/// Дата для APPEND (RFC 3501): "28-Nov-2026 16:06:00 +0000".
-pub fn imap_date(ts: i64) -> String {
+/// Год, месяц, день и секунды от начала дня (UTC) для времени Unix.
+pub(crate) fn civil(ts: i64) -> (i64, i64, i64, i64) {
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);
     // Гражданская дата из числа дней (алгоритм Г. Хиннанта).
@@ -133,8 +133,20 @@ pub fn imap_date(ts: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day, secs)
+}
+
+/// Дата для APPEND (RFC 3501): "28-Nov-2026 16:06:00 +0000".
+pub fn imap_date(ts: i64) -> String {
+    let (year, month, day, secs) = civil(ts);
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!("\"{day:02}-{}-{year:04} {:02}:{:02}:{:02} +0000\"", MONTHS[(month - 1) as usize], secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+/// Время в ISO 8601 (UTC): 2026-11-28T16:06:00Z.
+pub fn iso(ts: i64) -> String {
+    let (year, month, day, secs) = civil(ts);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
 fn failed(server: &Server, what: String) -> impl FnOnce(async_imap::error::Error) -> Error {
@@ -395,6 +407,7 @@ mod tests {
         assert_eq!(imap_date(0), "\"01-Jan-1970 00:00:00 +0000\"");
         assert_eq!(imap_date(1_764_345_960), "\"28-Nov-2025 16:06:00 +0000\"");
         assert_eq!(imap_date(951_782_400), "\"29-Feb-2000 00:00:00 +0000\"");
+        assert_eq!(iso(1_764_345_960), "2025-11-28T16:06:00Z");
     }
 
     #[test]
