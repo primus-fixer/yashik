@@ -46,6 +46,13 @@ jobs:
           "$RUNNER_TEMP/pymap/bin/pip" install -q pymap==0.36.7 aiosmtpd==1.4.6
           echo "YASHIK_PYMAP=$RUNNER_TEMP/pymap/bin/pymap" >> "$GITHUB_ENV"
           echo "YASHIK_AIOSMTPD=$RUNNER_TEMP/pymap/bin/python" >> "$GITHUB_ENV"
+      # Dovecot — для проверок CONDSTORE (pymap его не умеет): проверка запускает свой сервер от имени
+      # пользователя проверок на свободном порте; системный сервер не нужен.
+      - name: Сервер IMAP Dovecot
+        run: |
+          sudo apt-get install -y -q dovecot-imapd
+          sudo systemctl stop dovecot || true
+          echo "YASHIK_DOVECOT=/usr/sbin/dovecot" >> "$GITHUB_ENV"
       - run: cargo test -p yashik-core -p yashik-app
 
   frontend:

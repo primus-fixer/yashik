@@ -72,6 +72,11 @@ pub struct Stats {
     pub removed: usize,
     /// Загружено целиком заранее.
     pub bodies: usize,
+    /// Папок перечитано целиком и пропущено (на сервере в них ничего не изменилось — CONDSTORE).
+    #[serde(skip)]
+    pub scanned: usize,
+    #[serde(skip)]
+    pub skipped: usize,
 }
 
 /// Загрузить ящик: вход, папки, заголовки писем каждой папки, потом письма целиком — по настройке.
@@ -91,12 +96,13 @@ pub(crate) async fn sync_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Sen
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<Stats, Error> {
     let id = account::id_of(&account.email);
+    let condstore = enable_condstore(session, &account.imap).await;
     let folders = imap::list_folders(session, &account.imap).await?;
     with_db(store, |db| maildb::save_folders(db, &id, &folders))?;
     let mut stats = Stats::default();
     // Папки уже по порядку: «Входящие», «Отправленные», «Черновики», «Спам», «Корзина», потом остальные.
     for f in folders.iter().filter(|f| f.selectable) {
-        sync_folder(session, store, account, &id, f, &mut stats, progress).await?;
+        sync_folder(session, store, account, &id, f, condstore, &mut stats, progress).await?;
     }
     with_db(store, |db| maildb::prune_threads(db).map(|_| ()))?;
     stats.bodies = prefetch(session, store, account, &id, opts, progress).await?;
@@ -131,8 +137,9 @@ pub(crate) async fn inbox_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Se
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<Stats, Error> {
     let id = account::id_of(&account.email);
+    let condstore = enable_condstore(session, &account.imap).await;
     let mut stats = Stats::default();
-    sync_folder(session, store, account, &id, folder, &mut stats, progress).await?;
+    sync_folder(session, store, account, &id, folder, condstore, &mut stats, progress).await?;
     with_db(store, |db| maildb::prune_threads(db).map(|_| ()))?;
     stats.bodies = prefetch(session, store, account, &id, opts, progress).await?;
     Ok(stats)
@@ -211,12 +218,49 @@ fn with_db<T>(store: &Mutex<Store>, f: impl FnOnce(&mut rusqlite::Connection) ->
     f(st.conn_mut()).map_err(|e| Error::Other(format!("база писем: {e}")))
 }
 
+/// Включить CONDSTORE (RFC 7162), если сервер умеет: тогда у папки есть HIGHESTMODSEQ — по нему видно, что в
+/// папке ничего не изменилось (её можно не перечитывать) или какие отметки изменились с прошлой проверки.
+async fn enable_condstore<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(session: &mut Session<S>, server: &account::Server) -> bool {
+    let failed = |e: async_imap::error::Error| Error::Other(e.to_string());
+    let Ok(caps) = timed(server, session.capabilities(), failed).await else { return false };
+    if !(caps.has_str("CONDSTORE") && caps.has_str("ENABLE")) {
+        return false;
+    }
+    timed(server, session.run_command_and_check_ok("ENABLE CONDSTORE"), failed).await.is_ok()
+}
+
+/// Как перечитать папку: не трогать (на сервере в ней ничего не изменилось), взять только отметки,
+/// изменившиеся с прошлой проверки, или целиком.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    Skip,
+    Flags(u64),
+    Full,
+}
+
+/// Папка перечитывается целиком хотя бы раз в 6 часов — на случай, если сервер о чём-то не сообщил.
+const FULL_EVERY: i64 = 6 * 3600;
+
+fn plan(before: &maildb::FolderState, now_state: &maildb::FolderState, now: i64) -> Scan {
+    let (Some(old), Some(new)) = (before.modseq, now_state.modseq) else { return Scan::Full };
+    if before.scanned.is_none_or(|t| now - t >= FULL_EVERY) || before.uidnext != now_state.uidnext || before.total != now_state.total {
+        return Scan::Full;
+    }
+    match new.cmp(&old) {
+        std::cmp::Ordering::Equal => Scan::Skip,
+        std::cmp::Ordering::Greater => Scan::Flags(old),
+        std::cmp::Ordering::Less => Scan::Full,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<S>,
     store: &Mutex<Store>,
     account: &Account,
     id: &str,
     folder: &Folder,
+    condstore: bool,
     stats: &mut Stats,
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<(), Error> {
@@ -227,6 +271,44 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     if with_db(store, |db| maildb::uidvalidity(db, id, &folder.name))? != Some(validity) {
         with_db(store, |db| maildb::reset_folder(db, id, &folder.name, validity))?;
     }
+    let before = with_db(store, |db| maildb::folder_state(db, id, &folder.name))?;
+    let mut after = maildb::FolderState { modseq: mailbox.highest_modseq.filter(|_| condstore), uidnext: mailbox.uid_next, total: Some(mailbox.exists), scanned: before.scanned };
+    match plan(&before, &after, now()) {
+        Scan::Skip => {
+            stats.skipped += 1;
+            return Ok(());
+        }
+        Scan::Flags(since) => {
+            // Только письма, у которых что-то изменилось с прошлой проверки (CHANGEDSINCE).
+            let fetches = timed(server, async { session.uid_fetch("1:*", format!("(UID FLAGS) (CHANGEDSINCE {since})")).await?.try_collect::<Vec<_>>().await }, |e| {
+                Error::Other(format!("{}: не удалось прочитать папку «{}» ({e})", server.host, folder.title))
+            })
+            .await?;
+            let mut changed = Vec::new();
+            let mut gone = Vec::new();
+            for f in &fetches {
+                let Some(uid) = f.uid else { continue };
+                let (flags, deleted) = flags_of(f.flags());
+                if deleted {
+                    gone.push(uid);
+                } else {
+                    changed.push((uid, flags));
+                }
+            }
+            if !gone.is_empty() {
+                with_db(store, |db| maildb::remove(db, id, &folder.name, &gone))?;
+            }
+            if !changed.is_empty() {
+                with_db(store, |db| maildb::set_flags(db, id, &folder.name, &changed))?;
+            }
+            stats.removed += gone.len();
+            stats.changed += changed.len();
+            with_db(store, |db| maildb::set_folder_state(db, id, &folder.name, &after))?;
+            return Ok(());
+        }
+        Scan::Full => {}
+    }
+    stats.scanned += 1;
 
     // Что на сервере сейчас: номера писем и отметки (удалённые, но ещё не стёртые — как будто их нет).
     let on_server: HashMap<u32, Flags> = if mailbox.exists == 0 {
@@ -275,6 +357,9 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         stats.new += headers.len();
         progress(Progress { account: account.email.clone(), folder: folder.title.clone(), done, total, bodies: false });
     }
+    // Как папка выглядела в начале проверки: письма, пришедшие за это время, следующая проверка увидит.
+    after.scanned = Some(now());
+    with_db(store, |db| maildb::set_folder_state(db, id, &folder.name, &after))?;
     Ok(())
 }
 
@@ -450,6 +535,69 @@ mod tests {
     use crate::maildb::Place;
     use tokio::net::TcpStream;
 
+    /// CONDSTORE: папку без перемен не перечитывать, изменившиеся отметки — брать одни, а новое письмо или
+    /// удаление — перечитать папку целиком.
+    #[test]
+    fn condstore_reads_only_what_changed() {
+        let Some(d) = crate::imap::tests::dovecot() else { return };
+        let (dir, store) = store();
+        let server = Server::new("127.0.0.1", d.port);
+        let account = Account { email: "test@example.com".into(), login: "test".into(), ..demo("pass", server.clone()) };
+        rt().block_on(async {
+            let tcp = TcpStream::connect(("127.0.0.1", d.port)).await.unwrap();
+            let mut session = imap::login(async_imap::Client::new(tcp), &account, &server).await.unwrap();
+            let letter = |i: u32| format!("From: a@example.com\r\nSubject: Письмо {i}\r\nMessage-ID: <c{i}@example.com>\r\n\r\nтекст {i}\r\n").into_bytes();
+            for i in 1..=3 {
+                session.append("INBOX", None, None, &letter(i)).await.unwrap();
+            }
+            let all = Options { since: None, max_size: MAX_SIZE };
+            let quiet = |_p: Progress| {};
+            let first = sync_session(&mut session, &store, &account, &all, &quiet).await.unwrap();
+            assert_eq!((first.new, first.scanned, first.skipped), (3, 1, 0));
+            // Ничего не изменилось — папка не перечитывается.
+            let idle = sync_session(&mut session, &store, &account, &all, &quiet).await.unwrap();
+            assert_eq!((idle.new, idle.scanned, idle.skipped), (0, 0, 1));
+            // Письмо прочитали в другой программе — берётся только оно.
+            session.select("INBOX").await.unwrap();
+            let _: Vec<_> = session.uid_store("2", "+FLAGS (\\Seen)").await.unwrap().try_collect().await.unwrap();
+            let flags = sync_session(&mut session, &store, &account, &all, &quiet).await.unwrap();
+            assert_eq!((flags.changed, flags.scanned, flags.skipped), (1, 0, 0));
+            let seen = |subject: &str| maildb::list(store.lock().unwrap().conn(), &Place::Role(Role::Inbox), "", None, 10).unwrap().rows.into_iter().find(|r| r.subject == subject).unwrap().flags.seen;
+            assert!(seen("Письмо 2") && !seen("Письмо 1"));
+            // Помечено удалённым — пропадает без перечитывания; новое письмо — папка перечитывается целиком.
+            session.select("INBOX").await.unwrap();
+            let _: Vec<_> = session.uid_store("1", "+FLAGS (\\Deleted)").await.unwrap().try_collect().await.unwrap();
+            let deleted = sync_session(&mut session, &store, &account, &all, &quiet).await.unwrap();
+            assert_eq!((deleted.removed, deleted.scanned), (1, 0));
+            session.append("INBOX", None, None, &letter(4)).await.unwrap();
+            let fresh = sync_session(&mut session, &store, &account, &all, &quiet).await.unwrap();
+            assert_eq!((fresh.new, fresh.scanned), (1, 1));
+            let subjects: Vec<String> = maildb::list(store.lock().unwrap().conn(), &Place::Role(Role::Inbox), "", None, 10).unwrap().rows.into_iter().map(|r| r.subject).collect();
+            assert_eq!(subjects, ["Письмо 4", "Письмо 3", "Письмо 2"]);
+            // Удалённое стёрли совсем — число писем другое, папка перечитывается.
+            session.select("INBOX").await.unwrap();
+            let _: Vec<_> = session.expunge().await.unwrap().try_collect().await.unwrap();
+            let expunged = sync_session(&mut session, &store, &account, &all, &quiet).await.unwrap();
+            assert_eq!((expunged.scanned, expunged.removed), (1, 0));
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_plan() {
+        let st = |modseq: Option<u64>, uidnext: u32, total: u32, scanned: i64| maildb::FolderState { modseq, uidnext: Some(uidnext), total: Some(total), scanned: Some(scanned) };
+        let now = 10_000;
+        assert_eq!(plan(&st(Some(5), 10, 3, now - 60), &st(Some(5), 10, 3, now - 60), now), Scan::Skip);
+        assert_eq!(plan(&st(Some(5), 10, 3, now - 60), &st(Some(7), 10, 3, now - 60), now), Scan::Flags(5));
+        assert_eq!(plan(&st(Some(5), 10, 3, now - 60), &st(Some(7), 11, 4, now - 60), now), Scan::Full, "новое письмо");
+        assert_eq!(plan(&st(Some(5), 10, 3, now - 60), &st(Some(7), 10, 2, now - 60), now), Scan::Full, "стёрли");
+        assert_eq!(plan(&st(None, 10, 3, now - 60), &st(Some(5), 10, 3, now - 60), now), Scan::Full, "первая проверка");
+        assert_eq!(plan(&st(Some(5), 10, 3, now - 60), &st(None, 10, 3, now - 60), now), Scan::Full, "сервер без CONDSTORE");
+        assert_eq!(plan(&st(Some(5), 10, 3, now - FULL_EVERY), &st(Some(5), 10, 3, now), now), Scan::Full, "давно не перечитывали");
+        assert_eq!(plan(&st(Some(9), 10, 3, now - 60), &st(Some(5), 10, 3, now - 60), now), Scan::Full, "сервер сбросил счётчик");
+    }
+
     #[test]
     fn uid_sets() {
         assert_eq!(uid_set(&[104, 103, 101, 102, 200]), "101:104,200");
@@ -513,7 +661,7 @@ Sale!\r\n";
             // Первая загрузка: 4 во «Входящих», 2 в «Отправленных», в «Корзине» одно — помеченное удалённым, его не видно.
             let all = Options { since: None, max_size: MAX_SIZE };
             let first = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
-            assert_eq!(first, Stats { new: 6, changed: 0, removed: 0, bodies: 6 });
+            assert_eq!((first.new, first.changed, first.removed, first.bodies), (6, 0, 0, 6));
             let inbox = |q: &str| maildb::list(store.lock().unwrap().conn(), &Place::Role(Role::Inbox), q, None, 50).unwrap().rows;
             let subjects: Vec<String> = inbox("").iter().map(|r| r.subject.clone()).collect();
             assert_eq!(subjects, ["Hello, World!", "Important notice regarding your account", "Random question", "Re: Re: Random question"]);
@@ -529,7 +677,7 @@ Sale!\r\n";
             let _: Vec<_> = session.expunge().await.unwrap().try_collect().await.unwrap();
 
             let second = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
-            assert_eq!(second, Stats { new: 1, changed: 1, removed: 1, bodies: 1 });
+            assert_eq!((second.new, second.changed, second.removed, second.bodies), (1, 1, 1, 1));
             let rows = inbox("");
             let top = &rows[0];
             assert_eq!((top.subject.as_str(), top.who.as_str(), top.attachments), ("Отчёт за полгода", "Щукин Андрей", true));
