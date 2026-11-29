@@ -421,6 +421,31 @@ select.chip {
   flex-basis: 100%;
 }
 
+/* Письмо — перенос ключа из другой программы: код установки. */
+
+.letter-setup {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--inset);
+}
+
+.setup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-input {
+  font-family: var(--num);
+  font-size: 17px;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+.letter-setup .key-actions {
+  align-items: center;
+}
+
 /* Зашифровано и подписано — полосой под заголовком письма; неверная подпись и нерасшифрованное — тревожно. */
 
 .letter-seal {
@@ -464,6 +489,70 @@ select.chip {
 .folder-row.peer-row {
   grid-template-columns: minmax(0, 1fr) auto;
   min-height: 56px;
+}
+
+.peer-actions {
+  display: flex;
+  gap: 12px;
+}
+
+.peer-row .sub.warn-text {
+  color: var(--warn);
+}
+
+.peer-row .sub.peer-ok,
+.peer-row .sub.warn-text {
+  white-space: normal;
+}
+
+.key-box .key-actions {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.key-box .key-actions > button {
+  white-space: nowrap;
+}
+
+.key-links {
+  gap: 4px 20px;
+}
+
+.peer-item > .key-form {
+  margin-bottom: 8px;
+}
+
+.peer-row .sub.peer-ok {
+  color: var(--own);
+}
+
+.peer-ok svg {
+  vertical-align: -2px;
+}
+
+/* Отпечаток ключа и код установки — чтобы сверять и переписывать глазами. */
+.fingerprint {
+  margin: 0;
+  font-family: var(--num);
+  font-size: 17px;
+  line-height: 1.6;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  word-spacing: 0.25em;
+  overflow-wrap: anywhere;
+}
+
+.setup-code {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--num);
+  font-size: 22px;
+  line-height: 1.5;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
 }
 
 /* «Зашифровать» в новом письме. */
@@ -737,6 +826,7 @@ kbd {
   .when,
   .menu,
   .letter-list,
+  .letter-setup,
   .sheet-back {
     display: none !important;
   }

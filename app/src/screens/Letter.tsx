@@ -5,6 +5,7 @@ import { FOLDERS } from '../folders';
 import ListBand from './ListBand';
 import MovePicker from './MovePicker';
 import SealBand from './SealBand';
+import SetupBand from './SetupBand';
 import { Header, Icon } from '../ui';
 import When, { whenText } from './When';
 
@@ -291,7 +292,9 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
             </div>
           </div>
 
-          <SealBand seal={l.seal} />
+          <SealBand seal={l.seal} trust={l.trust} />
+
+          {l.setup && <SetupBand id={id} setup={l.setup} toast={toast} />}
 
           {l.list && <ListBand id={id} account={l.account} list={l.list} toast={toast} onDone={(at) => l.list && setL({ ...l, list: { ...l.list, unsubscribed: at } })} />}
 

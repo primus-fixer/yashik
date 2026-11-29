@@ -69,9 +69,12 @@ const demoFingerprint = () =>
   ).join(' ');
 const ownKeys: Record<string, { fingerprint: string; created: number }> = {};
 let peers = [
-  { addr: 'boris@example.com', fingerprint: '3F2A 91C4 7D10 BB82 0E5C  44A9 D2F1 6C3E 8A07 5B19', mutual: true, at: Math.floor(Date.now() / 1000) - 8 * 3600 },
-  { addr: 'shchukin@example.com', fingerprint: '9C41 0D7E A2B3 55F8 61C0  7E22 B9D4 03AF 1E6B C870', mutual: false, at: Math.floor(Date.now() / 1000) - 40 * 86400 },
+  { addr: 'boris@example.com', fingerprint: '3F2A 91C4 7D10 BB82 0E5C 44A9 D2F1 6C3E 8A07 5B19', mutual: true, at: Math.floor(Date.now() / 1000) - 8 * 3600, verified: false, changed: false },
+  { addr: 'shchukin@example.com', fingerprint: '9C41 0D7E A2B3 55F8 61C0 7E22 B9D4 03AF 1E6B C870', mutual: false, at: Math.floor(Date.now() / 1000) - 40 * 86400, verified: false, changed: true },
 ];
+// QR-код в демо — картинка-заглушка: настоящий рисует приложение.
+const DEMO_QR =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29" width="232" height="232"><rect width="29" height="29" fill="#fff"/><path d="M1 1h7v7H1zM21 1h7v7h-7zM1 21h7v7H1z" fill="none" stroke="#15232D" stroke-width="1"/><path d="M3 3h3v3H3zM23 3h3v3h-3zM3 23h3v3H3zM10 10h2v2h-2zM14 12h3v2h-3zM12 16h2v3h-2zM17 17h3v2h-3zM20 21h2v4h-2zM24 12h2v3h-2z" fill="#15232D"/></svg>';
 // Письма-образцы, которые пришли зашифрованными.
 const SEALED = new Set(['Договор: правки']);
 
@@ -364,6 +367,8 @@ export const demo: Api = {
       images_blocked: id === 1 && !images,
       attachments: r.attachments ? [{ index: 0, name: 'отчёт.pdf', mime: 'application/pdf', size: 184_320 }] : [],
       seal: SEALED.has(r.subject) ? { encrypted: true, signature: { kind: 'valid', fingerprint: peers[0].fingerprint.replace(/\s/g, '') }, error: null } : { encrypted: false, signature: null, error: null },
+      trust: SEALED.has(r.subject) && peers[0]?.verified ? 'verified' : null,
+      setup: null,
       list: 'list' in r && r.list ? { name: r.list, way: r.list.startsWith('Хабр') ? 'mail' : 'one_click', to: r.list.startsWith('Хабр') ? 'unsubscribe@habr.example' : null, unsubscribed: unsubscribed[r.list] ?? null } : null,
     };
     return letter;
@@ -479,7 +484,12 @@ export const demo: Api = {
       .map((x) => (x.match(/<([^>]+)>/)?.[1] ?? x).trim().toLowerCase())
       .filter((x) => x.includes('@'));
     const known = addrs.filter((a) => peers.some((p) => p.addr === a));
-    return { own: !!ownKeys[account], missing: addrs.filter((a) => !known.includes(a)), mutual: addrs.length > 0 && known.length === addrs.length && known.every((a) => peers.find((p) => p.addr === a)?.mutual) };
+    return {
+      own: !!ownKeys[account],
+      missing: addrs.filter((a) => !known.includes(a)),
+      mutual: addrs.length > 0 && known.length === addrs.length && known.every((a) => peers.find((p) => p.addr === a)?.mutual),
+      changed: known.filter((a) => peers.find((p) => p.addr === a)?.changed),
+    };
   },
   cryptStatus: async () => ({ boxes: accounts.map((a) => ({ account: a.id, email: a.email, key: ownKeys[a.id] ?? null })), peers }),
   cryptGenerate: async (account) => {
@@ -502,6 +512,29 @@ export const demo: Api = {
   },
   cryptForget: async (addr) => {
     peers = peers.filter((p) => p.addr !== addr);
+  },
+  cryptQr: async (account) => {
+    const key = ownKeys[account];
+    if (!key) throw 'У ящика нет ключа';
+    return { email: accounts.find((a) => a.id === account)?.email ?? account, fingerprint: key.fingerprint, svg: DEMO_QR };
+  },
+  cryptVerify: async (addr) => {
+    peers = peers.map((p) => (p.addr === addr ? { ...p, verified: true, changed: false } : p));
+  },
+  cryptUnverify: async (addr) => {
+    peers = peers.map((p) => (p.addr === addr ? { ...p, verified: false, changed: false } : p));
+  },
+  cryptScan: async () => {
+    throw 'В демо камеры нет';
+  },
+  cryptSetupSend: async (account) => {
+    if (!ownKeys[account]) throw 'У ящика нет ключа';
+    await new Promise((r) => setTimeout(r, 400));
+    const digits = Array.from({ length: 36 }, () => Math.floor(Math.random() * 10)).join('');
+    return { code: (digits.match(/.{4}/g) ?? []).join('-'), queued: false };
+  },
+  cryptSetupImport: async () => {
+    throw 'В демо писем-переносов ключа нет';
   },
   lettersAct: async (ids, _place, action) => {
     const undo: number[] = [];

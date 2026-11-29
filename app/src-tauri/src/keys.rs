@@ -1,12 +1,15 @@
 //! Настройки → «Шифрование»: свой ключ у каждого ящика (создать, добавить из другой программы, сохранить
-//! открытый или закрытый, удалить) и ключи собеседников, которые пришли в их письмах (Autocrypt).
+//! открытый или закрытый, перенести письмом в другую программу, удалить) и ключи собеседников, которые пришли
+//! в их письмах (Autocrypt), — с подтверждением при встрече: сравнить отпечатки или отсканировать QR-код.
 
+use crate::mail::Mail;
 use crate::{err, AppState, Res};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use yashik_core::account::{self, Account};
-use yashik_core::crypt::{self, OwnKey, Peer};
-use yashik_core::maildb;
+use yashik_core::crypt::{self, OwnKey, Peer, Trust};
+use yashik_core::queue::{self, After};
+use yashik_core::{compose, maildb, setup};
 
 fn now() -> i64 {
     yashik_core::mailsync::now()
@@ -35,6 +38,10 @@ pub struct PeerView {
     /// Просит шифровать.
     mutual: bool,
     at: i64,
+    /// Отпечаток сверен при встрече (или по QR-коду).
+    verified: bool,
+    /// Сверяли другой ключ: ключ сменился после проверки.
+    changed: bool,
 }
 
 #[derive(Serialize)]
@@ -58,7 +65,13 @@ pub fn crypt_status(state: State<'_, AppState>) -> Res<CryptStatus> {
         .collect();
     let mut peers: Vec<Peer> = st.list(crypt::PEER).map_err(err)?;
     peers.sort_by(|a, b| a.addr.cmp(&b.addr));
-    let peers = peers.into_iter().map(|p| PeerView { fingerprint: crypt::pretty(&p.fingerprint), addr: p.addr, mutual: p.mutual, at: p.at }).collect();
+    let peers = peers
+        .into_iter()
+        .map(|p| {
+            let trust = crypt::trust(&st, &p.addr, &p.fingerprint);
+            PeerView { fingerprint: crypt::pretty(&p.fingerprint), addr: p.addr, mutual: p.mutual, at: p.at, verified: trust == Some(Trust::Verified), changed: trust == Some(Trust::Changed) }
+        })
+        .collect();
     Ok(CryptStatus { boxes, peers })
 }
 
@@ -67,7 +80,7 @@ fn account_of(state: &AppState, id: &str) -> Res<Account> {
 }
 
 /// Свой ключ готов: расшифровать письма, которые пришли зашифрованными раньше, — для поиска и начала текста.
-fn reindex(app: &AppHandle) {
+pub(crate) fn reindex(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -180,8 +193,152 @@ pub fn crypt_delete(state: State<'_, AppState>, account: String) -> Res<()> {
     state.store()?.delete(crypt::KEY, &account).map_err(err)
 }
 
-/// Забыть ключ собеседника (например, он сменил программу и прежний ключ потерян).
+/// Забыть ключ собеседника (например, он сменил программу и прежний ключ потерян) — и его подтверждение.
 #[tauri::command]
 pub fn crypt_forget(state: State<'_, AppState>, addr: String) -> Res<()> {
-    state.store()?.delete(crypt::PEER, &addr.trim().to_lowercase()).map_err(err)
+    let addr = addr.trim().to_lowercase();
+    let mut st = state.store()?;
+    st.delete(crypt::PEER, &addr).map_err(err)?;
+    st.delete(crypt::VERIFIED, &addr).map_err(err)
+}
+
+// ——— Подтверждение ключа собеседника ———
+
+/// Свой отпечаток и QR-код для собеседника.
+#[derive(Serialize)]
+pub struct OwnQr {
+    email: String,
+    /// Отпечаток группами по четыре знака.
+    fingerprint: String,
+    /// QR-код `OPENPGP4FPR:…#a=…` картинкой SVG.
+    svg: String,
+}
+
+/// Отпечаток своего ключа и QR-код: собеседник сверит отпечаток или отсканирует код телефоном.
+#[tauri::command]
+pub fn crypt_qr(state: State<'_, AppState>, account: String) -> Res<OwnQr> {
+    let a = account_of(&state, &account)?;
+    let key: OwnKey = state.store()?.get(crypt::KEY, &account).map_err(err)?.ok_or("У ящика нет ключа")?;
+    let svg = kit_tauri::wifi::qr_svg(&crypt::fingerprint_uri(&key.fingerprint, &a.email))?;
+    Ok(OwnQr { email: a.email, fingerprint: crypt::pretty(&key.fingerprint), svg })
+}
+
+/// Отпечатки сверены: ключ собеседника подтверждён. `fingerprint` — тот, что был на экране.
+#[tauri::command]
+pub fn crypt_verify(state: State<'_, AppState>, addr: String, fingerprint: String) -> Res<()> {
+    crypt::confirm(&mut *state.store()?, &addr, &fingerprint, now())
+}
+
+/// Снять подтверждение ключа собеседника.
+#[tauri::command]
+pub fn crypt_unverify(state: State<'_, AppState>, addr: String) -> Res<()> {
+    state.store()?.delete(crypt::VERIFIED, &addr.trim().to_lowercase()).map_err(err)
+}
+
+/// Что вышло из QR-кода собеседника.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Scanned {
+    /// Отпечаток совпал с ключом из писем — ключ подтверждён.
+    Verified { addr: String },
+    /// Этот ключ уже был подтверждён.
+    Already { addr: String },
+    /// Отпечаток не совпал с ключом из писем.
+    Mismatch { addr: String },
+    /// Ключа собеседника ещё нет (адрес — если он был в коде).
+    NoKey { addr: Option<String> },
+    /// Это QR-код своего ключа.
+    Own { email: String },
+}
+
+/// QR-код ключа собеседника, отсканированный камерой телефона: сверить отпечаток с ключом из его писем.
+#[tauri::command]
+pub fn crypt_scan(state: State<'_, AppState>, text: String) -> Res<Scanned> {
+    let (fpr, addr) = crypt::parse_fingerprint_uri(&text).ok_or("Это не QR-код ключа OpenPGP")?;
+    let mut st = state.store()?;
+    if let Some((own, _)) = crypt::own_keys(&st).into_iter().find(|(k, _)| k.fingerprint == fpr) {
+        let email = st.get::<Account>(account::KIND, &own.account).ok().flatten().map(|a| a.email).unwrap_or(own.account);
+        return Ok(Scanned::Own { email });
+    }
+    let peer = match &addr {
+        Some(a) => crypt::peer(&st, a).map(|(p, _)| p),
+        None => st.list::<Peer>(crypt::PEER).map_err(err)?.into_iter().find(|p| p.fingerprint == fpr),
+    };
+    let Some(peer) = peer else { return Ok(Scanned::NoKey { addr }) };
+    if peer.fingerprint != fpr {
+        return Ok(Scanned::Mismatch { addr: peer.addr });
+    }
+    if crypt::trust(&st, &peer.addr, &fpr) == Some(Trust::Verified) {
+        return Ok(Scanned::Already { addr: peer.addr });
+    }
+    crypt::confirm(&mut st, &peer.addr, &fpr, now())?;
+    Ok(Scanned::Verified { addr: peer.addr })
+}
+
+// ——— Перенос ключа письмом (Autocrypt Setup Message) ———
+
+/// Письмо с ключом ушло (или ждёт связи); код установки — показать человеку.
+#[derive(Serialize)]
+pub struct SetupSent {
+    code: String,
+    queued: bool,
+}
+
+/// Перенести ключ ящика в другую программу: письмо себе с ключом, зашифрованным кодом установки. Код — в ответе
+/// (на экран), в письме его нет.
+#[tauri::command]
+pub async fn crypt_setup_send(state: State<'_, AppState>, mail: State<'_, Mail>, account: String) -> Res<SetupSent> {
+    let a = account_of(&state, &account)?;
+    let key: OwnKey = state.store()?.get(crypt::KEY, &account).map_err(err)?.ok_or("У ящика нет ключа")?;
+    let code = setup::new_code()?;
+    let (who, secret) = (a.clone(), code.clone());
+    let built = tauri::async_runtime::spawn_blocking(move || setup::message(&who, &key, &secret, now())).await.map_err(err)??;
+    let queued = match compose::send(&a, &built).await {
+        Ok(()) => false,
+        Err(yashik_core::imap::Error::Network(_)) => {
+            queue::queue_send(state.store()?.conn(), &account, setup::SUBJECT, &built, &built.raw, After::default()).map_err(err)?;
+            true
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    mail.jobs();
+    Ok(SetupSent { code, queued })
+}
+
+/// Ключ из письма-переноса добавлен: его отпечаток; `same` — у ящика уже был этот ключ.
+#[derive(Serialize)]
+pub struct SetupImported {
+    fingerprint: String,
+    same: bool,
+}
+
+/// Открыть письмо-перенос ключа кодом установки и сделать ключ ключом ящика. Другой ключ у ящика заменяется
+/// только с `replace`: письма, зашифрованные прежнему, перестанут открываться.
+#[tauri::command]
+pub async fn crypt_setup_import(app: AppHandle, state: State<'_, AppState>, id: i64, code: String, replace: bool) -> Res<SetupImported> {
+    let (stored, a, raw) = crate::letters::raw_of(&state, id).await?;
+    let info = setup::info(&raw).ok_or("Это письмо — не перенос ключа")?;
+    let me = a.email.trim().to_lowercase();
+    if info.from != me || !info.to.contains(&me) {
+        return Err("Перенос ключа — письмо ящика самому себе, а это письмо пришло с другого адреса: его ключ не принимается".into());
+    }
+    let code = setup::normalize(&code).ok_or("Код установки — 36 цифр: девять групп по четыре")?;
+    let account = stored.account.clone();
+    let id_of = account.clone();
+    let key = tauri::async_runtime::spawn_blocking(move || setup::open(&raw, &code).and_then(|data| crypt::import(&id_of, &data, "", now()))).await.map_err(err)??;
+    let fingerprint = crypt::pretty(&key.fingerprint);
+    {
+        let mut st = state.store()?;
+        if let Some(old) = st.get::<OwnKey>(crypt::KEY, &account).map_err(err)? {
+            if old.fingerprint == key.fingerprint {
+                return Ok(SetupImported { fingerprint, same: true });
+            }
+            if !replace {
+                return Err("У ящика уже есть другой ключ — подтвердите замену".into());
+            }
+        }
+        st.put(crypt::KEY, &account, &key).map_err(err)?;
+    }
+    reindex(&app);
+    Ok(SetupImported { fingerprint, same: false })
 }
