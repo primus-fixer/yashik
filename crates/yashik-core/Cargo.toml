@@ -31,8 +31,14 @@ mail-builder = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
 # Свои таблицы писем в базе kit (та же библиотека и версия, что у kit-core).
 rusqlite = { version = "0.42", default-features = false }
+# Очередь действий для сервера: действие хранится в базе как JSON.
+serde_json = "1"
+# Серверы «другой» почты по адресу: настройки в формате Thunderbird (HTTPS, тот же ureq, что у облака kit).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+quick-xml = "0.42"
+# Старые письма: заголовки байтами windows-1251 и KOI8-R (та же библиотека, что внутри mail-parser).
+encoding_rs = "0.8"
 
 [dev-dependencies]
 # Проверка TLS: свой сертификат для сервера в тесте.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-serde_json = "1"

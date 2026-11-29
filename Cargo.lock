@@ -6044,12 +6044,14 @@ dependencies = [
  "ammonia",
  "async-imap",
  "base64 0.22.1",
+ "encoding_rs",
  "futures",
  "getrandom 0.3.4",
  "kit-core",
  "lettre",
  "mail-builder",
  "mail-parser",
+ "quick-xml",
  "rcgen",
  "rusqlite",
  "rust-stemmers",
@@ -6058,6 +6060,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "ureq",
  "webpki-roots",
 ]
 

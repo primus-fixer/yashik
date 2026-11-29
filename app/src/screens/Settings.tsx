@@ -6,6 +6,7 @@ import { Cut, NAME, Seg } from '../ui';
 import AccountsSection from './Accounts';
 import CloudSection from './Cloud';
 import SecuritySection, { type Security } from './Security';
+import StorageSection from './Storage';
 import WifiSection from './Wifi';
 
 type Props = {
@@ -46,6 +47,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
       <h1 className="screen-title">Настройки</h1>
 
       <AccountsSection onChange={onAccounts} toast={nav.toast} synced={synced} />
+
+      <StorageSection toast={nav.toast} synced={synced} />
 
       <Cut id="look" title="Вид" hint={`${SCHEMES[scheme]?.name ?? ''}, ${mode === 'dark' ? 'тёмная' : mode === 'light' ? 'светлая' : 'как в системе'}`}>
         <div className="schemes" role="group" aria-label="Расцветка">

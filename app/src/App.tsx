@@ -265,7 +265,7 @@ export default function App() {
         id={route.id}
         several={accounts > 1}
         onBack={nav.back}
-        onCompose={(mode) => api.composeReply(route.id, mode).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)))}
+        onCompose={(mode, lid) => api.composeReply(lid, mode).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)))}
         onDeleted={() => {
           setToast('Письмо удалено');
           nav.back();

@@ -6,6 +6,7 @@
 
 use crate::account::{self, Account};
 use crate::imap::{self, timed, Error, Folder};
+use crate::letter;
 use crate::maildb::{self, Flags, Header};
 use crate::Store;
 use async_imap::imap_proto::BodyStructure;
@@ -22,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 const BATCH: usize = 200;
 
 /// Какие поля заголовка нужны для списка и цепочек.
-const FIELDS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO)])";
+const FIELDS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES)])";
 
 /// Как идёт загрузка — для экрана.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -31,7 +32,37 @@ pub struct Progress {
     pub folder: String,
     pub done: usize,
     pub total: usize,
+    /// Загружаются письма целиком (для чтения без сети), а не заголовки.
+    pub bodies: bool,
 }
+
+/// Что загружать, кроме заголовков (их — всегда все).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Письма целиком — новее этого времени (секунды Unix); `None` — все.
+    pub since: Option<i64>,
+    /// Письма больше — только когда их откроют.
+    pub max_size: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { since: Some(now() - 31 * DAY), max_size: MAX_SIZE }
+    }
+}
+
+/// Письма больше 10 МБ (обычно с большими вложениями) заранее не загружаются.
+pub const MAX_SIZE: u32 = 10 * 1024 * 1024;
+
+const DAY: i64 = 24 * 3600;
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Сколько писем загружать целиком за один запрос: не больше 50 и не больше 16 МБ.
+const BODY_BATCH: usize = 50;
+const BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Итог загрузки ящика.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -39,21 +70,24 @@ pub struct Stats {
     pub new: usize,
     pub changed: usize,
     pub removed: usize,
+    /// Загружено целиком заранее.
+    pub bodies: usize,
 }
 
-/// Загрузить ящик: вход, папки, письма каждой папки.
-pub async fn sync_account(store: &Mutex<Store>, account: &Account, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<Stats, Error> {
+/// Загрузить ящик: вход, папки, заголовки писем каждой папки, потом письма целиком — по настройке.
+pub async fn sync_account(store: &Mutex<Store>, account: &Account, opts: &Options, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<Stats, Error> {
     let client = imap::connect(&account.imap, imap::mozilla_roots()).await?;
     let mut session = imap::login(client, account, &account.imap).await?;
-    let result = sync_session(&mut session, store, account, progress).await;
+    let result = sync_session(&mut session, store, account, opts, progress).await;
     let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
     result
 }
 
-async fn sync_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+pub(crate) async fn sync_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<S>,
     store: &Mutex<Store>,
     account: &Account,
+    opts: &Options,
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<Stats, Error> {
     let id = account::id_of(&account.email);
@@ -64,7 +98,79 @@ async fn sync_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     for f in folders.iter().filter(|f| f.selectable) {
         sync_folder(session, store, account, &id, f, &mut stats, progress).await?;
     }
+    with_db(store, |db| maildb::prune_threads(db).map(|_| ()))?;
+    stats.bodies = prefetch(session, store, account, &id, opts, progress).await?;
+    if let Some(since) = opts.since {
+        // Недавно открытые старые письма остаются ещё неделю: их могли открыть, чтобы прочитать в дороге.
+        with_db(store, |db| maildb::prune_bodies(db, since, now() - 7 * DAY).map(|_| ()))?;
+    }
     Ok(stats)
+}
+
+/// Загрузить заранее письма целиком — чтобы читать без сети и искать по тексту. Новые первыми, пачками.
+async fn prefetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+    store: &Mutex<Store>,
+    account: &Account,
+    id: &str,
+    opts: &Options,
+    progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<usize, Error> {
+    let server = &account.imap;
+    let mut tried: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut done = 0;
+    loop {
+        let wanted: Vec<maildb::Wanted> = with_db(store, |db| maildb::wanted_bodies(db, id, opts.since, opts.max_size, 500))?.into_iter().filter(|w| !tried.contains(&w.id)).collect();
+        if wanted.is_empty() {
+            return Ok(done);
+        }
+        let total = done + wanted.len();
+        let mut folders: Vec<&str> = wanted.iter().map(|w| w.folder.as_str()).collect();
+        folders.sort_unstable();
+        folders.dedup();
+        for folder in folders {
+            let items: Vec<&maildb::Wanted> = wanted.iter().filter(|w| w.folder == folder).collect();
+            timed(server, session.examine(folder), |e| Error::Other(format!("{}: папка «{folder}» не открылась ({e})", server.host))).await?;
+            let mut i = 0;
+            while i < items.len() {
+                // Пачка: до 50 писем и до 16 МБ (одно большое письмо — отдельной пачкой).
+                let mut bytes = 0u64;
+                let mut end = i;
+                while end < items.len() && end - i < BODY_BATCH && (end == i || bytes + u64::from(items[end].size) <= BODY_BYTES) {
+                    bytes += u64::from(items[end].size);
+                    end += 1;
+                }
+                let chunk = &items[i..end];
+                i = end;
+                for w in chunk {
+                    tried.insert(w.id);
+                }
+                let set = uid_set(&chunk.iter().map(|w| w.uid).collect::<Vec<_>>());
+                let fetches = timed(server, async { session.uid_fetch(&set, "(UID BODY.PEEK[])").await?.try_collect::<Vec<_>>().await }, |e| {
+                    Error::Other(format!("{}: письма папки «{folder}» не загрузились ({e})", server.host))
+                })
+                .await?;
+                let bodies: Vec<(i64, Vec<u8>)> = fetches
+                    .iter()
+                    .filter_map(|f| {
+                        let uid = f.uid?;
+                        let body = f.body()?;
+                        chunk.iter().find(|w| w.uid == uid).map(|w| (w.id, body.to_vec()))
+                    })
+                    .collect();
+                // Разбор текста — вне блокировки базы: экраны в это время читают письма.
+                let texts: Vec<String> = bodies.iter().map(|(_, raw)| letter::text_of(raw)).collect();
+                with_db(store, |db| {
+                    for ((mid, raw), text) in bodies.iter().zip(&texts) {
+                        maildb::save_body(db, *mid, raw, text)?;
+                    }
+                    Ok(())
+                })?;
+                done += bodies.len();
+                progress(Progress { account: account.email.clone(), folder: folder.to_string(), done, total, bodies: true });
+            }
+        }
+    }
 }
 
 fn with_db<T>(store: &Mutex<Store>, f: impl FnOnce(&mut rusqlite::Connection) -> maildb::Result<T>) -> Result<T, Error> {
@@ -133,7 +239,7 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         with_db(store, |db| maildb::save_messages(db, id, &folder.name, &headers))?;
         done += chunk.len();
         stats.new += headers.len();
-        progress(Progress { account: account.email.clone(), folder: folder.title.clone(), done, total });
+        progress(Progress { account: account.email.clone(), folder: folder.title.clone(), done, total, bodies: false });
     }
     Ok(())
 }
@@ -184,7 +290,8 @@ fn header_of(f: &Fetch) -> Option<Parsed> {
     let (flags, deleted) = flags_of(f.flags());
     let mut h = Header { uid, flags, size: f.size.unwrap_or(0), attachments: f.bodystructure().is_some_and(has_attachment), ..Default::default() };
     let mut sent = None;
-    if let Some(m) = f.header().and_then(|raw| mail_parser::MessageParser::default().parse_headers(raw)) {
+    let fixed = f.header().map(letter::fix_headers);
+    if let Some(m) = fixed.as_deref().and_then(|raw| mail_parser::MessageParser::default().parse_headers(raw)) {
         h.subject = clean(m.subject().unwrap_or(""));
         if let Some(from) = m.from().and_then(|l| l.first()) {
             h.from_name = clean(from.name().unwrap_or(""));
@@ -202,12 +309,24 @@ fn header_of(f: &Fetch) -> Option<Parsed> {
         h.recipients = people.join(", ");
         h.recipient_addrs = addrs.join(" ");
         h.message_id = m.message_id().map(str::to_string);
-        let reply = m.in_reply_to();
-        h.in_reply_to = reply.as_text().or_else(|| reply.as_text_list().and_then(|l| l.first().map(|c| c.as_ref()))).map(str::to_string);
+        h.in_reply_to = ids(m.in_reply_to()).into_iter().next();
+        h.references = ids(m.references());
         sent = m.date().map(|d| d.to_timestamp());
     }
     h.date = f.internal_date().map(|d| d.timestamp()).or(sent).unwrap_or(0);
     Some(Parsed { header: h, deleted })
+}
+
+/// Message-ID из In-Reply-To и References (без угловых скобок — так их хранит и mail-parser).
+fn ids(v: &mail_parser::HeaderValue) -> Vec<String> {
+    match v {
+        mail_parser::HeaderValue::Text(t) => vec![t.trim().to_string()],
+        mail_parser::HeaderValue::TextList(l) => l.iter().map(|t| t.trim().to_string()).collect(),
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .filter(|i| !i.is_empty())
+    .collect()
 }
 
 /// Без переводов строк и лишних пробелов: тема и имена — в одну строку.
@@ -286,8 +405,9 @@ JVBERi0xLjQK\r\n\
             let progress = |pr: Progress| seen.lock().unwrap().push(pr);
 
             // Первая загрузка: 4 во «Входящих», 2 в «Отправленных», в «Корзине» одно — помеченное удалённым, его не видно.
-            let first = sync_session(&mut session, &store, &account, &progress).await.unwrap();
-            assert_eq!(first, Stats { new: 6, changed: 0, removed: 0 });
+            let all = Options { since: None, max_size: MAX_SIZE };
+            let first = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
+            assert_eq!(first, Stats { new: 6, changed: 0, removed: 0, bodies: 6 });
             let inbox = |q: &str| maildb::list(store.lock().unwrap().conn(), &Place::Role(Role::Inbox), q, None, 50).unwrap().rows;
             let subjects: Vec<String> = inbox("").iter().map(|r| r.subject.clone()).collect();
             assert_eq!(subjects, ["Hello, World!", "Important notice regarding your account", "Random question", "Re: Re: Random question"]);
@@ -302,11 +422,15 @@ JVBERi0xLjQK\r\n\
             let _: Vec<_> = session.uid_store("102", "+FLAGS (\\Deleted)").await.unwrap().try_collect().await.unwrap();
             let _: Vec<_> = session.expunge().await.unwrap().try_collect().await.unwrap();
 
-            let second = sync_session(&mut session, &store, &account, &progress).await.unwrap();
-            assert_eq!(second, Stats { new: 1, changed: 1, removed: 1 });
+            let second = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
+            assert_eq!(second, Stats { new: 1, changed: 1, removed: 1, bodies: 1 });
             let rows = inbox("");
             let top = &rows[0];
             assert_eq!((top.subject.as_str(), top.who.as_str(), top.attachments), ("Отчёт за полгода", "Щукин Андрей", true));
+            // Письмо загружено целиком заранее: начало текста в списке, поиск — и по тексту.
+            assert_eq!(top.snippet, "See the attachment.");
+            assert_eq!(inbox("attachment").len(), 1);
+            assert!(seen.lock().unwrap().iter().any(|p| p.bodies));
             assert!(rows.iter().find(|r| r.subject == "Hello, World!").unwrap().flags.seen);
             assert!(!rows.iter().any(|r| r.subject == "Random question"));
             // Ищется по словоформам и транслиту — в теме, отправителе и получателях.

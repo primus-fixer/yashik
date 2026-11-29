@@ -10,6 +10,7 @@ use yashik_core::compose::{self, Draft};
 use yashik_core::imap::Role;
 use yashik_core::letter::{self, Letter};
 use yashik_core::maildb::{self, Flags, Stored};
+use yashik_core::queue::{self, After, Spot};
 use yashik_core::remote;
 
 fn now() -> i64 {
@@ -53,25 +54,60 @@ pub struct LetterView {
     letter: Letter,
 }
 
-/// Открыть письмо. Непрочитанное помечается прочитанным — на устройстве сразу, на сервере в фоне.
+/// Открыть письмо. Непрочитанное помечается прочитанным — на устройстве сразу, на сервере очередью.
 #[tauri::command]
-pub async fn letter_open(app: AppHandle, state: State<'_, AppState>, id: i64, images: bool) -> Res<LetterView> {
+pub async fn letter_open(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, images: bool) -> Res<LetterView> {
     let (stored, account, raw) = raw_of(&state, id).await?;
     let mut flags = stored.flags;
     if !flags.seen {
-        flags.seen = true;
-        maildb::set_message_flags(state.store()?.conn(), id, flags).map_err(err)?;
-        let (account, folder, uid) = (account.clone(), stored.folder.clone(), stored.uid);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Ok(mut s) = remote::session(&account).await {
-                let _ = remote::set_flag(&mut s, &account.imap, &folder, uid, "\\Seen", true).await;
-                remote::logout(s).await;
-            }
-            app.state::<Mail>().wake();
-        });
+        flags = queue::flag(state.store()?.conn(), &stored, "\\Seen", true).map_err(err)?;
+        mail.jobs();
     }
     Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), flags, letter: letter::parse(&raw, images) })
+}
+
+/// Письмо цепочки для экрана: кто, когда, начало текста; целиком его открывает `letter_open`.
+#[derive(Serialize)]
+pub struct ThreadLetter {
+    id: i64,
+    /// Адрес ящика, в котором письмо.
+    account: String,
+    role: String,
+    date: i64,
+    from: letter::Person,
+    /// Кому и копия — именами, одной строкой.
+    recipients: String,
+    subject: String,
+    flags: Flags,
+    attachments: bool,
+    snippet: String,
+}
+
+/// Цепочка письма: все её письма от первого к последнему (из «Корзины» и «Спама» — только оттуда).
+#[tauri::command]
+pub fn thread_open(state: State<'_, AppState>, id: i64) -> Res<Vec<ThreadLetter>> {
+    let st = state.store()?;
+    let items = maildb::thread(st.conn(), id).map_err(err)?;
+    if items.is_empty() {
+        return Err("Письма уже нет — обновите список".into());
+    }
+    let accounts: Vec<Account> = st.list(account::KIND).map_err(err)?;
+    let email = |id: &str| accounts.iter().find(|a| account::id_of(&a.email) == id).map_or_else(|| id.to_string(), |a| a.email.clone());
+    Ok(items
+        .into_iter()
+        .map(|i| ThreadLetter {
+            id: i.id,
+            account: email(&i.account),
+            role: i.role,
+            date: i.date,
+            from: letter::Person { name: i.from_name, addr: i.from_addr },
+            recipients: i.recipients,
+            subject: i.subject,
+            flags: i.flags,
+            attachments: i.attachments,
+            snippet: i.snippet,
+        })
+        .collect())
 }
 
 /// Ссылка из письма — в браузере; только http, https и mailto.
@@ -136,42 +172,27 @@ pub async fn attachment_save(app: AppHandle, state: State<'_, AppState>, id: i64
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Удалить письмо: в «Корзину», а из «Корзины» — насовсем.
+/// Удалить письмо: в «Корзину», а из «Корзины» — насовсем. Из списка оно пропадает сразу, на сервер
+/// удаление уходит очередью — и без связи тоже.
 #[tauri::command]
-pub async fn letter_delete(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64) -> Res<()> {
-    let (stored, account, _) = locate(&state, id)?;
-    let trash = maildb::folder_with_role(state.store()?.conn(), &stored.account, Role::Trash).map_err(err)?;
-    let mut s = remote::session(&account).await.map_err(|e| e.to_string())?;
-    let r = match trash.filter(|t| stored.role != Role::Trash && *t != stored.folder) {
-        Some(t) => remote::move_to(&mut s, &account.imap, &stored.folder, stored.uid, &t).await,
-        None => remote::expunge(&mut s, &account.imap, &stored.folder, stored.uid).await,
-    };
-    remote::logout(s).await;
-    r.map_err(|e| e.to_string())?;
-    maildb::forget_message(state.store()?.conn_mut(), id).map_err(err)?;
-    mail.wake();
+pub fn letter_delete(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64) -> Res<()> {
+    let (stored, _, _) = locate(&state, id)?;
+    queue::delete(state.store()?.conn(), &stored).map_err(err)?;
+    mail.jobs();
     Ok(())
 }
 
 /// Поставить или снять отметку: `seen` — прочитано, `flagged` — важное.
 #[tauri::command]
-pub async fn letter_flag(state: State<'_, AppState>, id: i64, flag: String, on: bool) -> Res<Flags> {
-    let (stored, account, _) = locate(&state, id)?;
+pub fn letter_flag(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, flag: String, on: bool) -> Res<Flags> {
+    let (stored, _, _) = locate(&state, id)?;
     let imap_flag = match flag.as_str() {
         "seen" => "\\Seen",
         "flagged" => "\\Flagged",
         _ => return Err("неизвестная отметка".into()),
     };
-    let mut s = remote::session(&account).await.map_err(|e| e.to_string())?;
-    let r = remote::set_flag(&mut s, &account.imap, &stored.folder, stored.uid, imap_flag, on).await;
-    remote::logout(s).await;
-    r.map_err(|e| e.to_string())?;
-    let mut flags = stored.flags;
-    match flag.as_str() {
-        "seen" => flags.seen = on,
-        _ => flags.flagged = on,
-    }
-    maildb::set_message_flags(state.store()?.conn(), id, flags).map_err(err)?;
+    let flags = queue::flag(state.store()?.conn(), &stored, imap_flag, on).map_err(err)?;
+    mail.jobs();
     Ok(flags)
 }
 
@@ -212,62 +233,64 @@ async fn prepare(state: &AppState, draft: &Draft) -> Res<(Account, Vec<(String, 
     Ok((account, files))
 }
 
-/// Стереть черновик, который заменило сохранённое или отправленное письмо.
-async fn drop_replaced(state: &AppState, draft: &Draft) {
-    let Some(old) = draft.replaces else { return };
-    let Ok((stored, account, _)) = locate(state, old) else { return };
-    if let Ok(mut s) = remote::session(&account).await {
-        if remote::expunge(&mut s, &account.imap, &stored.folder, stored.uid).await.is_ok() {
-            if let Ok(mut st) = state.store() {
-                let _ = maildb::forget_message(st.conn_mut(), old);
-            }
-        }
-        remote::logout(s).await;
-    }
+/// Где письмо на сервере и в базе — для действий после отправки.
+fn spot(state: &AppState, id: Option<i64>) -> Res<Option<Spot>> {
+    let Some(id) = id else { return Ok(None) };
+    Ok(maildb::stored(state.store()?.conn(), id).map_err(err)?.as_ref().map(Spot::of))
 }
 
-/// Отправить письмо. Копия — в «Отправленных»: если сервер не положил её туда сам, её кладёт «Ящик».
+/// Итог отправки: `queued` — связи нет, письмо ждёт в очереди и уйдёт, когда она появится.
+#[derive(Serialize)]
+pub struct Sent {
+    queued: bool,
+}
+
+/// Отправить письмо. Нет связи — письмо ждёт в очереди. Копия — в «Отправленных» (если сервер не положил
+/// её сам), у исходного письма — «отвечено», заменённый черновик стирается.
 #[tauri::command]
-pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<()> {
+pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<Sent> {
     let (account, files) = prepare(&state, &draft).await?;
     let (built, copy) = compose::build_both(&account, &draft, &files, now())?;
-    compose::send(&account, &built).await.map_err(|e| e.to_string())?;
-    // Дальше — не страшно, если не получится: письмо уже ушло.
-    let sent = maildb::folder_with_role(state.store()?.conn(), &draft.account, Role::Sent).ok().flatten();
-    if let Ok(mut s) = remote::session(&account).await {
-        if let Some(sent) = sent {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if let Ok(false) = remote::has_message_id(&mut s, &account.imap, &sent, &built.message_id).await {
-                let _ = remote::append(&mut s, &account.imap, &sent, "(\\Seen)", &copy).await;
-            }
+    let after = {
+        let st = state.store()?;
+        After {
+            sent: maildb::folder_with_role(st.conn(), &draft.account, Role::Sent).map_err(err)?,
+            drafts: maildb::folder_with_role(st.conn(), &draft.account, Role::Drafts).map_err(err)?,
+            answered: None,
+            replaces: None,
         }
-        if let Some(orig) = draft.answers {
-            if let Ok((stored, _, _)) = locate(&state, orig) {
-                if remote::set_flag(&mut s, &account.imap, &stored.folder, stored.uid, "\\Answered", true).await.is_ok() {
-                    let flags = Flags { answered: true, ..stored.flags };
-                    let _ = maildb::set_message_flags(state.store()?.conn(), orig, flags);
-                }
-            }
+    };
+    let after = After { answered: spot(&state, draft.answers)?, replaces: spot(&state, draft.replaces)?, ..after };
+    let queued = match compose::send(&account, &built).await {
+        Ok(()) => {
+            queue::after_send(state.store()?.conn(), &draft.account, &built.message_id, &copy, &after).map_err(err)?;
+            false
         }
-        remote::logout(s).await;
-    }
-    drop_replaced(&state, &draft).await;
-    mail.wake();
-    Ok(())
+        Err(yashik_core::imap::Error::Network(_)) => {
+            queue::queue_send(state.store()?.conn(), &draft.account, draft.subject.trim(), &built, &copy, after).map_err(err)?;
+            true
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    mail.jobs();
+    Ok(Sent { queued })
 }
 
-/// Сохранить черновик в папку «Черновики» ящика: он виден и в других почтовых программах.
+/// Сохранить черновик в «Черновики» ящика (он виден и в других почтовых программах). Без связи — очередью.
 #[tauri::command]
 pub async fn compose_save(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<()> {
     let (account, files) = prepare(&state, &draft).await?;
-    let folder = maildb::folder_with_role(state.store()?.conn(), &draft.account, Role::Drafts).map_err(err)?.ok_or("У ящика нет папки «Черновики» — обновите почту и попробуйте снова")?;
     let built = compose::build(&account, &draft, &files, false, now())?;
-    let mut s = remote::session(&account).await.map_err(|e| e.to_string())?;
-    let r = remote::append(&mut s, &account.imap, &folder, "(\\Seen \\Draft)", &built.raw).await;
-    remote::logout(s).await;
-    r.map_err(|e| e.to_string())?;
-    drop_replaced(&state, &draft).await;
-    mail.wake();
+    {
+        let st = state.store()?;
+        let folder = maildb::folder_with_role(st.conn(), &draft.account, Role::Drafts).map_err(err)?.ok_or("У ящика нет папки «Черновики» — обновите почту и попробуйте снова")?;
+        let old = match draft.replaces {
+            Some(id) => maildb::stored(st.conn(), id).map_err(err)?,
+            None => None,
+        };
+        queue::save_draft(st.conn(), &draft.account, &folder, draft.subject.trim(), &built.raw, old.as_ref()).map_err(err)?;
+    }
+    mail.jobs();
     Ok(())
 }
 

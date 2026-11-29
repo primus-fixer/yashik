@@ -88,6 +88,19 @@
   color: var(--ink);
 }
 
+/* Цепочка: число писем рядом с отправителем; начало текста — третьей строкой, всегда приглушённо. */
+
+.mail-count {
+  margin-left: 6px;
+  font-weight: 400;
+  font-size: 13px;
+  color: var(--ink2);
+}
+
+.mail-row.unread .lines .mail-snippet {
+  color: var(--ink2);
+}
+
 .mail-meta {
   display: flex;
   flex-direction: column;
@@ -218,4 +231,57 @@
 
 .compose .key-actions {
   margin-top: 8px;
+}
+
+/* Цепочка: письма карточками; свёрнутое — строкой «кто, начало текста, когда». */
+
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thread-letter {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surf);
+}
+
+.thread-letter.open {
+  padding-bottom: 14px;
+}
+
+.thread-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 6px 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+}
+
+.thread-head.unread .lines .title {
+  font-weight: 600;
+}
+
+.letter-tools {
+  margin-left: auto;
+}
+
+/* Строка ящика в настройках: две ссылки-действия рядом. */
+
+.row-tools {
+  display: flex;
+  gap: 14px;
+  flex-shrink: 0;
 }

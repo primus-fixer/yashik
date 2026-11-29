@@ -18,6 +18,7 @@ export default function AccountsSection({ onChange, toast, synced }: Props) {
   const [list, setList] = useState<AccountView[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<AccountView | null>(null);
+  const [editing, setEditing] = useState<AccountView | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = () => api.accounts().then(setList, (e) => toast(message(e)));
@@ -52,11 +53,29 @@ export default function AccountsSection({ onChange, toast, synced }: Props) {
             <span className="title">{a.email}</span>
             <span className="sub">{[a.title, a.name].filter(Boolean).join(' · ')}</span>
           </span>
-          <button type="button" className="link-btn" disabled={busy} onClick={() => setRemoving(a)}>
-            Отключить
-          </button>
+          <span className="row-tools">
+            <button type="button" className="link-btn" disabled={busy} onClick={() => setEditing(editing?.id === a.id ? null : a)}>
+              Изменить
+            </button>
+            <button type="button" className="link-btn" disabled={busy} onClick={() => setRemoving(a)}>
+              Отключить
+            </button>
+          </span>
         </div>
       ))}
+      {editing && (
+        <EditForm
+          key={editing.id}
+          account={editing}
+          onDone={(a, changed) => {
+            setEditing(null);
+            toast(changed ? `Пароль ${a.email} обновлён` : `${a.email} сохранён`);
+            onChange();
+            load();
+          }}
+          onCancel={() => setEditing(null)}
+        />
+      )}
       {removing && (
         <div className="paircard stack-s" role="group" aria-label="Отключить ящик">
           <p className="small">
@@ -94,6 +113,49 @@ export default function AccountsSection({ onChange, toast, synced }: Props) {
   );
 }
 
+/** Изменить ящик: имя в письмах и новый пароль приложения — когда старый отозвали или он сменился. */
+function EditForm({ account, onDone, onCancel }: { account: AccountView; onDone: (a: AccountView, password: boolean) => void; onCancel: () => void }) {
+  const [name, setName] = useState(account.name);
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <form
+      className="key-form"
+      aria-label={`Изменить ${account.email}`}
+      onSubmit={(e) => {
+        e.preventDefault();
+        setBusy(true);
+        setError(null);
+        api
+          .accountUpdate({ id: account.id, name, password })
+          .then((a) => onDone(a, !!password))
+          .catch((e) => setError(message(e)))
+          .finally(() => setBusy(false));
+      }}
+    >
+      <p className="cloud-form-title">{account.email}</p>
+      <label className="field">
+        <span>Имя в письмах</span>
+        <input autoComplete="name" placeholder="Иван Петров" value={name} onChange={(e) => setName(e.target.value)} disabled={busy} />
+      </label>
+      <label className="field">
+        <span>{account.provider === 'other' ? 'Новый пароль' : 'Новый пароль приложения'} — если старый не подходит</span>
+        <input type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} disabled={busy} />
+      </label>
+      {error && <p className="small warn-text">{error}</p>}
+      <div className="key-actions">
+        <button type="submit" className="btn primary small" disabled={busy}>
+          {busy ? (password ? 'Проверяю вход…' : 'Сохраняю…') : 'Сохранить'}
+        </button>
+        <button type="button" className="link-btn" disabled={busy} onClick={onCancel}>
+          Отмена
+        </button>
+      </div>
+    </form>
+  );
+}
+
 function AddForm({ onDone, onCancel }: { onDone: (a: AccountView, folders: number) => void; onCancel: () => void }) {
   const [email, setEmail] = useState('');
   // Служба выбирается по адресу, пока её не выбрали вручную.
@@ -102,6 +164,8 @@ function AddForm({ onDone, onCancel }: { onDone: (a: AccountView, folders: numbe
   const [name, setName] = useState('');
   const [imap, setImap] = useState('');
   const [smtp, setSmtp] = useState('');
+  // «Другая почта»: серверы находятся по адресу; вписать их руками — по ссылке.
+  const [manual, setManual] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const provider = picked ?? (email.includes('@') ? providerOf(email) : 'yandex');
@@ -111,7 +175,7 @@ function AddForm({ onDone, onCancel }: { onDone: (a: AccountView, folders: numbe
     setBusy(true);
     setError(null);
     api
-      .accountAdd({ email, password, name, provider, imap, smtp })
+      .accountAdd({ email, password, name, provider, imap: manual ? imap : '', smtp: manual ? smtp : '' })
       .then((r) => onDone(r.account, r.folders))
       .catch((e) => setError(message(e)))
       .finally(() => setBusy(false));
@@ -147,7 +211,15 @@ function AddForm({ onDone, onCancel }: { onDone: (a: AccountView, folders: numbe
           )}
         </div>
       )}
-      {other && (
+      {other && !manual && (
+        <p className="small muted">
+          Серверы почты найдутся сами по адресу.{' '}
+          <button type="button" className="link-btn" disabled={busy} onClick={() => setManual(true)}>
+            Вписать вручную
+          </button>
+        </p>
+      )}
+      {other && manual && (
         <>
           <label className="field">
             <span>Сервер IMAP</span>
@@ -169,8 +241,8 @@ function AddForm({ onDone, onCancel }: { onDone: (a: AccountView, folders: numbe
       </label>
       {error && <p className="small warn-text">{error}</p>}
       <div className="key-actions">
-        <button type="submit" className="btn primary small" disabled={busy || !email.trim() || !password || (other && (!imap.trim() || !smtp.trim()))}>
-          {busy ? 'Проверяю вход…' : 'Подключить'}
+        <button type="submit" className="btn primary small" disabled={busy || !email.trim() || !password || (other && manual && (!imap.trim() || !smtp.trim()))}>
+          {busy ? (other && !manual ? 'Ищу настройки и проверяю вход…' : 'Проверяю вход…') : 'Подключить'}
         </button>
         <button type="button" className="link-btn" disabled={busy} onClick={onCancel}>
           Отмена
