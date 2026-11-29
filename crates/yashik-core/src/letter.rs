@@ -111,6 +111,7 @@ pub fn parse(raw: &[u8], images: bool) -> Letter {
         .attachments()
         .enumerate()
         .filter(|(_, p)| !(p.content_id().is_some_and(|cid| inline.contains_key(cid.trim_matches(['<', '>']))) && p.attachment_name().is_none()))
+        .filter(|(_, p)| !service(p))
         .map(|(index, p)| Attachment {
             index,
             name: p.attachment_name().map(clean).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("вложение-{}", index + 1)),
@@ -186,6 +187,11 @@ pub fn text_of(raw: &[u8]) -> String {
     }
 }
 
+/// Служебная часть OpenPGP — подпись письма или «Version: 1» зашифрованного: не вложение для человека.
+fn service(p: &mail_parser::MessagePart) -> bool {
+    p.content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case("application") && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("pgp-signature") || s.eq_ignore_ascii_case("pgp-encrypted")))
+}
+
 /// Вложение по номеру: имя, тип и содержимое.
 pub fn attachment(raw: &[u8], index: usize) -> Option<(String, String, Vec<u8>)> {
     let raw = &*fix_headers(raw);
@@ -198,8 +204,9 @@ pub fn attachment(raw: &[u8], index: usize) -> Option<(String, String, Vec<u8>)>
 
 /// Все вложения письма — для пересылки.
 pub fn attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
-    let count = MessageParser::default().parse(raw).map(|m| m.attachments().count()).unwrap_or(0);
-    (0..count).filter_map(|i| attachment(raw, i)).collect()
+    let fixed = fix_headers(raw);
+    let keep: Vec<usize> = MessageParser::default().parse(&*fixed).map(|m| m.attachments().enumerate().filter(|(_, p)| !service(p)).map(|(i, _)| i).collect()).unwrap_or_default();
+    keep.into_iter().filter_map(|i| attachment(raw, i)).collect()
 }
 
 /// Чистый HTML: только разметка и оформление. Возвращает и то, убрано ли что-то внешнее.

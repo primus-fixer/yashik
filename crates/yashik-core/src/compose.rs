@@ -41,6 +41,9 @@ pub struct Draft {
     /// Черновик (номер в базе), который заменяет это письмо: после сохранения или отправки он стирается.
     #[serde(default)]
     pub replaces: Option<i64>,
+    /// Зашифровать письмо: у всех получателей должны быть ключи.
+    #[serde(default)]
+    pub encrypt: bool,
 }
 
 /// Адреса из строки «Имя <адрес>, адрес; …». Пустая строка — пустой список.
@@ -101,21 +104,35 @@ pub struct Built {
     pub recipients: Vec<String>,
 }
 
+/// Шифрование письма и заголовок Autocrypt.
+#[derive(Default)]
+pub struct Crypt {
+    /// Заголовок Autocrypt своего ключа: по нему собеседник сможет писать зашифрованно.
+    pub autocrypt: Option<String>,
+    /// Зашифровать: кому и чьим ключом подписать.
+    pub lock: Option<crate::crypt::Lock>,
+}
+
 /// Собрать письмо. `for_send` — для отправки: без заголовка «Скрытая копия» и только с получателями.
-pub fn build(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], for_send: bool, date: i64) -> Result<Built, String> {
-    build_with(account, d, files, for_send, date, new_message_id(account))
+pub fn build(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], for_send: bool, date: i64, crypt: &Crypt) -> Result<Built, String> {
+    build_with(account, d, files, for_send, date, new_message_id(account), crypt)
 }
 
 /// Письмо для отправки и его копия для «Отправленных» (со скрытой копией) — с одним Message-ID и датой:
 /// ответы на письмо найдут копию, а проверка «положил ли сервер копию сам» узнает её.
-pub fn build_both(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], date: i64) -> Result<(Built, Vec<u8>), String> {
+pub fn build_both(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], date: i64, crypt: &Crypt) -> Result<(Built, Vec<u8>), String> {
     let id = new_message_id(account);
-    let send = build_with(account, d, files, true, date, id.clone())?;
-    let copy = build_with(account, d, files, false, date, id)?.raw;
+    let send = build_with(account, d, files, true, date, id.clone(), crypt)?;
+    let copy = build_with(account, d, files, false, date, id, crypt)?.raw;
     Ok((send, copy))
 }
 
-fn build_with(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], for_send: bool, date: i64, message_id: String) -> Result<Built, String> {
+/// Тема зашифрованного письма снаружи: настоящая — внутри (защищённые заголовки).
+pub const HIDDEN_SUBJECT: &str = "...";
+
+fn build_with(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)], for_send: bool, date: i64, message_id: String, crypt: &Crypt) -> Result<Built, String> {
+    use mail_builder::headers::{content_type::ContentType, raw::Raw};
+    use mail_builder::mime::MimePart;
     let to = parse_addresses(&d.to)?;
     let cc = parse_addresses(&d.cc)?;
     let bcc = parse_addresses(&d.bcc)?;
@@ -123,29 +140,58 @@ fn build_with(account: &Account, d: &Draft, files: &[(String, String, Vec<u8>)],
         return Err("Кому отправить? Впишите адрес".into());
     }
     let list = |people: &[Person]| -> Vec<(String, String)> { people.iter().map(|p| (p.name.clone(), p.addr.clone())).collect() };
-    let mut m = mail_builder::MessageBuilder::new()
-        .from((account.name.clone(), account.email.clone()))
-        .subject(d.subject.trim().to_string())
-        .date(date)
-        .message_id(message_id.clone())
-        .text_body(d.body.replace("\r\n", "\n"));
-    if !to.is_empty() {
-        m = m.to(list(&to));
-    }
-    if !cc.is_empty() {
-        m = m.cc(list(&cc));
-    }
-    if !bcc.is_empty() && !for_send {
-        m = m.bcc(list(&bcc));
-    }
-    if let Some(id) = d.in_reply_to.as_ref().filter(|s| !s.is_empty()) {
-        m = m.in_reply_to(id.clone());
-    }
-    if !d.references.is_empty() {
-        m = m.references(d.references.clone());
-    }
-    for (name, mime, data) in files {
-        m = m.attachment(mime.clone(), name.clone(), data.clone());
+    // Адреса, тема, дата и цепочка: у зашифрованного письма — и снаружи (с темой «...»), и внутри.
+    let heads = |subject: String, with_bcc: bool| {
+        let mut m = mail_builder::MessageBuilder::new().from((account.name.clone(), account.email.clone())).subject(subject).date(date).message_id(message_id.clone());
+        if !to.is_empty() {
+            m = m.to(list(&to));
+        }
+        if !cc.is_empty() {
+            m = m.cc(list(&cc));
+        }
+        if with_bcc && !bcc.is_empty() {
+            m = m.bcc(list(&bcc));
+        }
+        if let Some(id) = d.in_reply_to.as_ref().filter(|s| !s.is_empty()) {
+            m = m.in_reply_to(id.clone());
+        }
+        if !d.references.is_empty() {
+            m = m.references(d.references.clone());
+        }
+        m
+    };
+    let text = d.body.replace("\r\n", "\n");
+    let mut m = match &crypt.lock {
+        None => {
+            let mut m = heads(d.subject.trim().to_string(), !for_send).text_body(text);
+            for (name, mime, data) in files {
+                m = m.attachment(mime.clone(), name.clone(), data.clone());
+            }
+            m
+        }
+        Some(lock) => {
+            // Внутри — всё письмо; protected-headers="v1": тема и адреса внутри — настоящие.
+            let body = if files.is_empty() {
+                MimePart::new(ContentType::new("text/plain").attribute("charset", "utf-8").attribute("protected-headers", "v1"), text)
+            } else {
+                let mut parts = vec![MimePart::new("text/plain", text)];
+                for (name, mime, data) in files {
+                    parts.push(MimePart::new(mime.clone(), data.clone()).attachment(name.clone()));
+                }
+                MimePart::new(ContentType::new("multipart/mixed").attribute("protected-headers", "v1"), parts)
+            };
+            let inner = heads(d.subject.trim().to_string(), false).body(body).write_to_vec().map_err(|e| format!("письмо не собралось: {e}"))?;
+            let armored = crate::crypt::encrypt(&inner, lock)?.replace("\r\n", "\n").replace('\n', "\r\n");
+            let version = MimePart::new("application/pgp-encrypted", b"Version: 1\r\n".to_vec()).header("Content-Description", Raw::new("PGP/MIME version identification")).transfer_encoding("7bit");
+            let data = MimePart::new(ContentType::new("application/octet-stream").attribute("name", "encrypted.asc"), armored)
+                .header("Content-Description", Raw::new("OpenPGP encrypted message"))
+                .header("Content-Disposition", ContentType::new("inline").attribute("filename", "encrypted.asc"))
+                .transfer_encoding("7bit");
+            heads(HIDDEN_SUBJECT.to_string(), !for_send).body(MimePart::new(ContentType::new("multipart/encrypted").attribute("protocol", "application/pgp-encrypted"), vec![version, data]))
+        }
+    };
+    if let Some(value) = &crypt.autocrypt {
+        m = m.header("Autocrypt", Raw::new(value.clone()));
     }
     let raw = m.write_to_vec().map_err(|e| format!("письмо не собралось: {e}"))?;
     let recipients = to.iter().chain(&cc).chain(&bcc).map(|p| p.addr.clone()).collect();
@@ -344,7 +390,7 @@ mod tests {
             ..Default::default()
         };
         let files = vec![("отчёт.pdf".to_string(), "application/pdf".to_string(), b"%PDF-1.4\n".to_vec())];
-        let sent = build(&me(), &d, &files, true, 1_763_442_000).unwrap();
+        let sent = build(&me(), &d, &files, true, 1_763_442_000, &Crypt::default()).unwrap();
         assert_eq!(sent.recipients, ["julia@example.com", "boss@example.com", "secret@example.com"]);
         let l = letter::parse(&sent.raw, false);
         assert_eq!(l.subject, "Отчёт за ноябрь");
@@ -356,10 +402,10 @@ mod tests {
         assert_eq!(l.message_id.as_deref(), Some(sent.message_id.as_str()));
         assert!(sent.message_id.ends_with("@example.com"));
         // Черновик хранит скрытую копию и может быть без получателей.
-        let draft = build(&me(), &d, &[], false, 0).unwrap();
+        let draft = build(&me(), &d, &[], false, 0, &Crypt::default()).unwrap();
         assert!(String::from_utf8_lossy(&draft.raw).to_lowercase().contains("bcc:"));
-        assert!(build(&me(), &Draft { subject: "x".into(), ..Default::default() }, &[], false, 0).is_ok());
-        assert!(build(&me(), &Draft { subject: "x".into(), ..Default::default() }, &[], true, 0).is_err());
+        assert!(build(&me(), &Draft { subject: "x".into(), ..Default::default() }, &[], false, 0, &Crypt::default()).is_ok());
+        assert!(build(&me(), &Draft { subject: "x".into(), ..Default::default() }, &[], true, 0, &Crypt::default()).is_err());
     }
 
     #[test]
@@ -383,7 +429,7 @@ mod tests {
     #[test]
     fn bcc_is_removed_before_sending_a_draft() {
         let d = Draft { to: "julia@example.com".into(), bcc: "Тайный Получатель <secret@example.com>, other@example.com".into(), subject: "Тема".into(), body: "текст".into(), ..Default::default() };
-        let (_, copy) = build_both(&me(), &d, &[], 1_763_442_000).unwrap();
+        let (_, copy) = build_both(&me(), &d, &[], 1_763_442_000, &Crypt::default()).unwrap();
         assert_eq!(letter::parse(&copy, false).bcc.len(), 2);
         let clean = without_bcc(&copy);
         let l = letter::parse(&clean, false);
@@ -395,7 +441,7 @@ mod tests {
     #[test]
     fn sent_letter_and_its_copy_share_the_message_id() {
         let d = Draft { to: "julia@example.com".into(), bcc: "secret@example.com".into(), subject: "Копия".into(), body: "текст".into(), ..Default::default() };
-        let (send, copy) = build_both(&me(), &d, &[], 1_763_442_000).unwrap();
+        let (send, copy) = build_both(&me(), &d, &[], 1_763_442_000, &Crypt::default()).unwrap();
         let copy = letter::parse(&copy, false);
         assert_eq!(copy.message_id.as_deref(), Some(send.message_id.as_str()));
         // Скрытая копия — только в копии для «Отправленных», в письме, которое уходит, её нет.
@@ -424,7 +470,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let d = Draft { to: "julia@example.com".into(), bcc: "secret@example.com".into(), subject: "Тест отправки".into(), body: "Привет".into(), ..Default::default() };
-        let built = build(&me(), &d, &[], true, 1_763_442_000).unwrap();
+        let built = build(&me(), &d, &[], true, 1_763_442_000, &Crypt::default()).unwrap();
         let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").port(port).build();
         let result = crate::imap::tests::rt().block_on(deliver(&transport, &me(), &built));
         std::thread::sleep(Duration::from_millis(300));

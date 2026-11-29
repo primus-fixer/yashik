@@ -6,7 +6,8 @@ use crate::{err, AppState, Res};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use yashik_core::account::{self, Account};
-use yashik_core::compose::{self, Draft};
+use yashik_core::compose::{self, Crypt, Draft};
+use yashik_core::crypt::{self, Lock, Seal};
 use yashik_core::imap::Role;
 use yashik_core::letter::{self, Letter};
 use yashik_core::lists::{self, Unsubscribe};
@@ -37,9 +38,35 @@ async fn raw_of(state: &AppState, id: i64) -> Res<(Stored, Account, Vec<u8>)> {
     let r = remote::fetch(&mut s, &account.imap, &stored.folder, stored.uid).await;
     remote::logout(s).await;
     let raw = r.map_err(|e| e.to_string())?;
-    let text = letter::parse(&raw, false).text;
-    maildb::save_body(state.store()?.conn_mut(), id, &raw, &text).map_err(err)?;
+    // Зашифрованное — расшифровать для поиска и начала текста (тема снаружи — «...», настоящая внутри).
+    let keys = own_secrets(state)?;
+    let ix = crypt::index(&raw, &keys);
+    maildb::save_body_with(state.store()?.conn_mut(), id, &raw, &ix).map_err(err)?;
     Ok((stored, account, raw))
+}
+
+/// Свои закрытые ключи всех ящиков.
+fn own_secrets(state: &AppState) -> Res<Vec<crypt::SignedSecretKey>> {
+    let st = state.store()?;
+    Ok(crypt::own_keys(&st).into_iter().map(|(_, k)| k).collect())
+}
+
+/// Письмо для показа: зашифрованное — расшифровать своими ключами, подпись — проверить ключом отправителя.
+fn opened(state: &AppState, raw: Vec<u8>) -> Res<crypt::Opened> {
+    if !crypt::sealed(&raw) {
+        return Ok(crypt::Opened { raw, seal: Seal::default() });
+    }
+    let st = state.store()?;
+    let keys: Vec<_> = crypt::own_keys(&st).into_iter().map(|(_, k)| k).collect();
+    let sender = |addr: &str| crypt::peer(&st, addr).map(|(_, k)| k);
+    Ok(crypt::open(&raw, &keys, &sender))
+}
+
+/// Письмо целиком для показа: из базы или с сервера, расшифрованное.
+async fn opened_of(state: &AppState, id: i64) -> Res<(Stored, Account, crypt::Opened)> {
+    let (stored, account, raw) = raw_of(state, id).await?;
+    let o = opened(state, raw)?;
+    Ok((stored, account, o))
 }
 
 /// Открытое письмо для экрана.
@@ -53,6 +80,8 @@ pub struct LetterView {
     flags: Flags,
     /// Письмо рассылки: её имя и как от неё отписаться.
     list: Option<ListView>,
+    /// Зашифровано ли, подписано ли и чьим ключом.
+    seal: Seal,
     #[serde(flatten)]
     letter: Letter,
 }
@@ -105,14 +134,14 @@ fn list_view(state: &AppState, s: &Stored) -> Res<Option<ListView>> {
 /// Открыть письмо. Непрочитанное помечается прочитанным — на устройстве сразу, на сервере очередью.
 #[tauri::command]
 pub async fn letter_open(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, images: bool) -> Res<LetterView> {
-    let (stored, account, raw) = raw_of(&state, id).await?;
+    let (stored, account, o) = opened_of(&state, id).await?;
     let mut flags = stored.flags;
     if !flags.seen {
         flags = queue::flag(state.store()?.conn(), &stored, "\\Seen", true).map_err(err)?;
         mail.jobs();
     }
     let list = list_view(&state, &stored)?;
-    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), flags, list, letter: letter::parse(&raw, images) })
+    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), flags, list, seal: o.seal, letter: letter::parse(&o.raw, images) })
 }
 
 /// Письмо цепочки для экрана: кто, когда, начало текста; целиком его открывает `letter_open`.
@@ -194,8 +223,8 @@ fn safe_name(name: &str) -> (String, String) {
 /// Сохранить вложение в «Загрузки» (имя не перезаписывает существующий файл) и показать его в папке.
 #[tauri::command]
 pub async fn attachment_save(app: AppHandle, state: State<'_, AppState>, id: i64, index: usize) -> Res<String> {
-    let (_, _, raw) = raw_of(&state, id).await?;
-    let (name, _, data) = letter::attachment(&raw, index).ok_or("Вложения нет")?;
+    let (_, _, o) = opened_of(&state, id).await?;
+    let (name, _, data) = letter::attachment(&o.raw, index).ok_or("Вложения нет")?;
     let dir = app.path().download_dir().map_err(|_| "Не найдена папка «Загрузки»".to_string())?;
     std::fs::create_dir_all(&dir).map_err(err)?;
     let (stem, ext) = safe_name(&name);
@@ -256,30 +285,103 @@ pub fn compose_new(state: State<'_, AppState>) -> Res<Draft> {
 /// Ответ, ответ всем или пересылка письма: `mode` — reply, all, forward.
 #[tauri::command]
 pub async fn compose_reply(state: State<'_, AppState>, id: i64, mode: String) -> Res<Draft> {
-    let (_, account, raw) = raw_of(&state, id).await?;
-    let l = letter::parse(&raw, false);
-    Ok(match mode.as_str() {
+    let (_, account, o) = opened_of(&state, id).await?;
+    let l = letter::parse(&o.raw, false);
+    let draft = match mode.as_str() {
         "forward" => compose::forward(&l, &account, id),
         "all" => compose::reply(&l, &account, id, true),
         _ => compose::reply(&l, &account, id, false),
-    })
+    };
+    // На зашифрованное письмо — и ответ зашифрованный (если ключи у всех есть: это проверит экран письма).
+    Ok(Draft { encrypt: o.seal.encrypted && o.seal.error.is_none(), ..draft })
 }
 
 /// Продолжить черновик из папки «Черновики».
 #[tauri::command]
 pub async fn compose_draft(state: State<'_, AppState>, id: i64) -> Res<Draft> {
-    let (_, account, raw) = raw_of(&state, id).await?;
-    Ok(compose::from_draft(&letter::parse(&raw, false), &account, id))
+    let (_, account, o) = opened_of(&state, id).await?;
+    if let Some(error) = &o.seal.error {
+        return Err(format!("Черновик зашифрован и не открылся: {error}"));
+    }
+    Ok(Draft { encrypt: o.seal.encrypted, ..compose::from_draft(&letter::parse(&o.raw, false), &account, id) })
 }
 
 /// Ящик письма и вложения, которые с ним пересылаются.
 async fn prepare(state: &AppState, draft: &Draft) -> Res<(Account, Vec<(String, String, Vec<u8>)>)> {
     let account: Account = state.store()?.get(account::KIND, &draft.account).map_err(err)?.ok_or("Ящик отправителя отключён — выберите другой")?;
     let files = match draft.forward {
-        Some(id) => letter::attachments(&raw_of(state, id).await?.2),
+        Some(id) => letter::attachments(&opened_of(state, id).await?.2.raw),
         None => Vec::new(),
     };
     Ok((account, files))
+}
+
+/// Шифрование письма: заголовок Autocrypt своего ключа, а если письмо шифруется — ключи получателей (скрытой
+/// копии — отдельно) и свой. `draft_only` — черновик: шифруется только себе.
+fn crypt_for(state: &AppState, account: &Account, draft: &Draft, draft_only: bool) -> Res<Crypt> {
+    let st = state.store()?;
+    let own = crypt::own_key(&st, &draft.account);
+    let autocrypt = if draft_only { None } else { own.as_ref().and_then(|(_, k)| crypt::autocrypt(&account.email, k).ok()) };
+    if !draft.encrypt {
+        return Ok(Crypt { autocrypt, lock: None });
+    }
+    let (_, signer) = own.ok_or("Чтобы шифровать письма, создайте ключ ящика: Настройки → Шифрование")?;
+    if draft_only {
+        return Ok(Crypt { autocrypt, lock: Some(Lock { to: vec![], hidden: vec![], signer }) });
+    }
+    let mut missing = Vec::new();
+    let mut keys = |list: &str| -> Res<Vec<crypt::SignedPublicKey>> {
+        let mut out = Vec::new();
+        for p in compose::parse_addresses(list)? {
+            if p.addr.eq_ignore_ascii_case(&account.email) {
+                continue;
+            }
+            match crypt::peer(&st, &p.addr) {
+                Some((_, k)) => out.push(k),
+                None => missing.push(p.addr.clone()),
+            }
+        }
+        Ok(out)
+    };
+    let to = [keys(&draft.to)?, keys(&draft.cc)?].concat();
+    let hidden = keys(&draft.bcc)?;
+    if !missing.is_empty() {
+        return Err(format!("Нет ключа шифрования у {}: письмо не зашифровать. Выключите шифрование или дождитесь письма от них из программы с Autocrypt", missing.join(", ")));
+    }
+    Ok(Crypt { autocrypt, lock: Some(Lock { to, hidden, signer }) })
+}
+
+/// Можно ли зашифровать письмо этим получателям: есть ли свой ключ, у кого нет ключа, все ли просят шифровать.
+#[derive(Serialize)]
+pub struct KeysView {
+    own: bool,
+    missing: Vec<String>,
+    mutual: bool,
+}
+
+#[tauri::command]
+pub fn compose_keys(state: State<'_, AppState>, account: String, to: String, cc: String, bcc: String) -> Res<KeysView> {
+    let st = state.store()?;
+    let id = account::id_of(&account);
+    let own = crypt::own_key(&st, &id).is_some();
+    let email: Option<Account> = st.get(account::KIND, &id).map_err(err)?;
+    let mine = email.map(|a| a.email).unwrap_or_default();
+    let mut missing = Vec::new();
+    let mut mutual = true;
+    let mut any = false;
+    for list in [&to, &cc, &bcc] {
+        for p in compose::parse_addresses(list).unwrap_or_default() {
+            if p.addr.eq_ignore_ascii_case(&mine) {
+                continue;
+            }
+            any = true;
+            match crypt::peer(&st, &p.addr) {
+                Some((peer, _)) => mutual &= peer.mutual,
+                None => missing.push(p.addr),
+            }
+        }
+    }
+    Ok(KeysView { own, missing, mutual: any && mutual })
 }
 
 /// Черновик, который заменяет новое письмо, был запланирован «отправить позже» — отменить: иначе другое
@@ -315,8 +417,9 @@ pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, dra
 
 async fn send_draft(state: &AppState, mail: &Mail, draft: &Draft) -> Res<Sent> {
     let (account, files) = prepare(state, draft).await?;
+    let crypt = crypt_for(state, &account, draft, false)?;
     cancel_replaced_plan(state, draft)?;
-    let (built, copy) = compose::build_both(&account, draft, &files, now())?;
+    let (built, copy) = compose::build_both(&account, draft, &files, now(), &crypt)?;
     let after = {
         let st = state.store()?;
         After {
@@ -419,8 +522,9 @@ pub async fn compose_send_later(state: State<'_, AppState>, mail: State<'_, Mail
         return Err("Выберите время в будущем".into());
     }
     let (account, files) = prepare(&state, &draft).await?;
+    let crypt = crypt_for(&state, &account, &draft, false)?;
     cancel_replaced_plan(&state, &draft)?;
-    let (built, copy) = compose::build_both(&account, &draft, &files, at)?;
+    let (built, copy) = compose::build_both(&account, &draft, &files, at, &crypt)?;
     let after = {
         let st = state.store()?;
         After {
@@ -445,8 +549,10 @@ pub fn later_cancel(state: State<'_, AppState>, account: String, message_id: Str
 #[tauri::command]
 pub async fn compose_save(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<()> {
     let (account, files) = prepare(&state, &draft).await?;
+    // Черновик зашифрованного письма — зашифрован себе: на сервере его текста не прочитать.
+    let crypt = crypt_for(&state, &account, &draft, true)?;
     cancel_replaced_plan(&state, &draft)?;
-    let built = compose::build(&account, &draft, &files, false, now())?;
+    let built = compose::build(&account, &draft, &files, false, now(), &crypt)?;
     {
         let st = state.store()?;
         let folder = maildb::folder_with_role(st.conn(), &draft.account, Role::Drafts).map_err(err)?.ok_or("У ящика нет папки «Черновики» — обновите почту и попробуйте снова")?;

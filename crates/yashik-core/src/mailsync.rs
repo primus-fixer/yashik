@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 const BATCH: usize = 200;
 
 /// Какие поля заголовка нужны для списка и цепочек.
-const FIELDS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST PRECEDENCE)])";
+const FIELDS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST PRECEDENCE AUTOCRYPT)])";
 
 /// Как идёт загрузка — для экрана.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -119,6 +119,8 @@ async fn prefetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let server = &account.imap;
     let mut tried: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut done = 0;
+    // Свои ключи: зашифрованные письма расшифровываются для поиска и начала текста (база и так зашифрована).
+    let keys: Vec<crate::crypt::SignedSecretKey> = store.lock().map(|st| crate::crypt::own_keys(&st).into_iter().map(|(_, k)| k).collect()).unwrap_or_default();
     loop {
         let wanted: Vec<maildb::Wanted> = with_db(store, |db| maildb::wanted_bodies(db, id, opts.since, opts.max_size, 500))?.into_iter().filter(|w| !tried.contains(&w.id)).collect();
         if wanted.is_empty() {
@@ -159,10 +161,10 @@ async fn prefetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                     })
                     .collect();
                 // Разбор текста — вне блокировки базы: экраны в это время читают письма.
-                let texts: Vec<String> = bodies.iter().map(|(_, raw)| letter::text_of(raw)).collect();
+                let texts: Vec<maildb::Indexed> = bodies.iter().map(|(_, raw)| crate::crypt::index(raw, &keys)).collect();
                 with_db(store, |db| {
-                    for ((mid, raw), text) in bodies.iter().zip(&texts) {
-                        maildb::save_body(db, *mid, raw, text)?;
+                    for ((mid, raw), ix) in bodies.iter().zip(&texts) {
+                        maildb::save_body_with(db, *mid, raw, ix)?;
                     }
                     Ok(())
                 })?;
@@ -237,11 +239,33 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         .await?;
         let headers: Vec<Header> = fetches.iter().filter_map(header_of).filter(|h| !h.deleted).map(|h| h.header).collect();
         with_db(store, |db| maildb::save_messages(db, id, &folder.name, &headers))?;
+        note_keys(store, account, folder, &headers);
         done += chunk.len();
         stats.new += headers.len();
         progress(Progress { account: account.email.clone(), folder: folder.title.clone(), done, total, bodies: false });
     }
     Ok(())
+}
+
+/// Ключи собеседников из заголовков Autocrypt новых писем — записями kit на все устройства. Свои письма,
+/// «Спам» и «Корзина» не в счёт: в спаме чужой ключ под чужим адресом подсунуть проще всего.
+fn note_keys(store: &Mutex<Store>, account: &Account, folder: &Folder, headers: &[Header]) {
+    if matches!(folder.role, imap::Role::Junk | imap::Role::Trash | imap::Role::Sent | imap::Role::Drafts) {
+        return;
+    }
+    let peers: Vec<crate::crypt::Peer> = headers
+        .iter()
+        .filter(|h| !h.from_addr.eq_ignore_ascii_case(&account.email))
+        .filter_map(|h| crate::crypt::peer_from(h.autocrypt.as_deref()?, &h.from_addr, h.date.min(now())))
+        .collect();
+    if peers.is_empty() {
+        return;
+    }
+    if let Ok(mut st) = store.lock() {
+        for p in peers {
+            let _ = crate::crypt::note(&mut st, p);
+        }
+    }
 }
 
 /// Поиск по тексту писем на сервере ящика — в папках места (или везде, кроме «Спама» и «Корзины»).
@@ -313,7 +337,10 @@ struct Parsed {
 fn header_of(f: &Fetch) -> Option<Parsed> {
     let uid = f.uid?;
     let (flags, deleted) = flags_of(f.flags());
-    let mut h = Header { uid, flags, size: f.size.unwrap_or(0), attachments: f.bodystructure().is_some_and(has_attachment), ..Default::default() };
+    let encrypted = f.bodystructure().is_some_and(|b| matches!(b, BodyStructure::Multipart { common, .. } if common.ty.subtype.eq_ignore_ascii_case("encrypted")));
+    // У зашифрованного вложения внутри — видно только после расшифровки.
+    let attachments = !encrypted && f.bodystructure().is_some_and(has_attachment);
+    let mut h = Header { uid, flags, size: f.size.unwrap_or(0), attachments, encrypted, ..Default::default() };
     let mut sent = None;
     let fixed = f.header().map(letter::fix_headers);
     if let Some(m) = fixed.as_deref().and_then(|raw| mail_parser::MessageParser::default().parse_headers(raw)) {
@@ -340,6 +367,10 @@ fn header_of(f: &Fetch) -> Option<Parsed> {
         h.list = list.name;
         h.unsubscribe = list.unsubscribe;
         h.one_click = list.one_click;
+        // Autocrypt — только у письма с одним отправителем (так велит Autocrypt).
+        if m.from().and_then(|a| a.as_list()).is_some_and(|l| l.len() == 1) {
+            h.autocrypt = m.header_raw("Autocrypt").map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
         sent = m.date().map(|d| d.to_timestamp());
     }
     h.date = f.internal_date().map(|d| d.timestamp()).or(sent).unwrap_or(0);
@@ -367,6 +398,8 @@ fn clean(s: &str) -> String {
 fn has_attachment(b: &BodyStructure<'_>) -> bool {
     match b {
         BodyStructure::Multipart { bodies, .. } => bodies.iter().any(has_attachment),
+        // Подпись письма OpenPGP — не вложение.
+        BodyStructure::Basic { common, .. } if common.ty.ty.eq_ignore_ascii_case("application") && common.ty.subtype.eq_ignore_ascii_case("pgp-signature") => false,
         BodyStructure::Basic { common, .. } | BodyStructure::Text { common, .. } | BodyStructure::Message { common, .. } => {
             match common.disposition.as_ref().map(|d| d.ty.to_ascii_lowercase()) {
                 Some(d) if d == "attachment" => true,
@@ -505,6 +538,26 @@ Sale!\r\n";
             assert_eq!(unread(true).get("newsletters"), Some(&1));
             assert_eq!(unread(true)["inbox"] + 1, unread(false)["inbox"]);
             assert_eq!(unread(false).get("newsletters"), None);
+            drop(st);
+
+            // Шифрование: у ящика свой ключ; Боб присылает письмо с Autocrypt — его ключ запоминается; его
+            // зашифрованное письмо загружается целиком и расшифровывается для поиска: тема — настоящая.
+            let mine = crate::crypt::generate(&id, "", &account.email, 1).unwrap();
+            store.lock().unwrap().put(crate::crypt::KEY, &id, &mine).unwrap();
+            let bob = crate::crypt::secret_of(&crate::crypt::generate("bob@example.com", "Боб", "bob@example.com", 1).unwrap()).unwrap();
+            let bob_account = account::Account { email: "bob@example.com".into(), name: "Боб".into(), ..account.clone() };
+            let draft = crate::compose::Draft { to: account.email.clone(), subject: "Пароль от сейфа".into(), body: "Код: тюльпан".into(), ..Default::default() };
+            let lock = crate::crypt::Lock { to: vec![crate::crypt::secret_of(&mine).unwrap().to_public_key()], hidden: vec![], signer: bob.clone() };
+            let crypt = crate::compose::Crypt { autocrypt: Some(crate::crypt::autocrypt("bob@example.com", &bob).unwrap()), lock: Some(lock) };
+            let letter = crate::compose::build(&bob_account, &draft, &[], true, now(), &crypt).unwrap();
+            session.append("INBOX", None, None, &letter.raw).await.unwrap();
+            let fourth = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
+            assert_eq!((fourth.new, fourth.bodies), (1, 1));
+            let st = store.lock().unwrap();
+            let bob_peer = crate::crypt::peer(&st, "bob@example.com").unwrap().0;
+            assert!(bob_peer.mutual);
+            let found = maildb::list(st.conn(), &Place::Role(Role::Inbox), "тюльпан", None, 10).unwrap().rows;
+            assert_eq!(found.iter().map(|r| (r.subject.as_str(), r.snippet.as_str())).collect::<Vec<_>>(), [("Пароль от сейфа", "Код: тюльпан")]);
             let _ = id;
         });
         drop(store);

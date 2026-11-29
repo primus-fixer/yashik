@@ -66,6 +66,8 @@ pub fn migrate(db: &Connection) -> Result<()> {
     add_column(db, "list_id", "TEXT")?;
     add_column(db, "unsub", "TEXT")?;
     add_column(db, "one_click", "INTEGER NOT NULL DEFAULT 0")?;
+    // Зашифрованное письмо: Claude его текста не видит, в списке — замок.
+    add_column(db, "encrypted", "INTEGER NOT NULL DEFAULT 0")?;
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS mail_message_by_thread ON mail_message (thread);
         CREATE TABLE IF NOT EXISTS mail_ref (
@@ -94,7 +96,8 @@ pub fn migrate(db: &Connection) -> Result<()> {
     if !has {
         db.execute_batch("ALTER TABLE mail_job ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0")?;
     }
-    // Версия 2 — цепочки: письмам, загруженным раньше, не хватает References; версия 3 — заголовков рассылок. Письма на устройстве — копия
+    // Версия 2 — цепочки: письмам, загруженным раньше, не хватает References; версия 3 — заголовков рассылок;
+    // версия 4 — шифрования: ключей Autocrypt из прежних писем и отметки «зашифровано». Письма на устройстве — копия
     // сервера, поэтому их проще загрузить заново, чем дописывать: заголовки придут со следующей проверкой почты.
     let version: i64 = db.query_row("SELECT value FROM mail_meta WHERE key = 'schema'", [], |r| r.get(0)).optional()?.unwrap_or(1);
     if version < SCHEMA {
@@ -108,7 +111,7 @@ pub fn migrate(db: &Connection) -> Result<()> {
 }
 
 /// Версия таблиц писем: растёт, когда письма, загруженные раньше, надо загрузить заново.
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
 
 fn add_column(db: &Connection, name: &str, decl: &str) -> Result<()> {
     let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('mail_message') WHERE name = ?1")?.exists([name])?;
@@ -148,6 +151,10 @@ pub struct Header {
     /// Как отписаться (List-Unsubscribe) и можно ли одним запросом (RFC 8058).
     pub unsubscribe: Option<String>,
     pub one_click: bool,
+    /// Заголовок Autocrypt — ключ отправителя для шифрования (в базе писем не хранится: ключи — записи kit).
+    pub autocrypt: Option<String>,
+    /// Письмо зашифровано (PGP/MIME).
+    pub encrypted: bool,
     pub flags: Flags,
     pub size: u32,
     pub attachments: bool,
@@ -226,8 +233,8 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
     let tx = db.transaction()?;
     {
         let mut ins = tx.prepare(
-            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments, recipient_addrs, refs, list_id, unsub, one_click)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            "INSERT INTO mail_message (account, folder, uid, date, from_name, from_addr, recipients, subject, message_id, in_reply_to, seen, flagged, answered, size, attachments, recipient_addrs, refs, list_id, unsub, one_click, encrypted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT (account, folder, uid) DO UPDATE SET seen = excluded.seen, flagged = excluded.flagged, answered = excluded.answered
              RETURNING id",
         )?;
@@ -254,7 +261,8 @@ pub fn save_messages(db: &mut Connection, account: &str, folder: &str, headers: 
                     h.references.join(" "),
                     h.list,
                     h.unsubscribe,
-                    h.one_click
+                    h.one_click,
+                    h.encrypted
                 ],
                 |r| r.get(0),
             )?;
@@ -356,6 +364,8 @@ pub struct Row {
     pub message_id: Option<String>,
     /// Рассылка: её имя; у личных писем — `None`.
     pub list: Option<String>,
+    /// Письмо зашифровано.
+    pub encrypted: bool,
 }
 
 /// Что показать: общую папку всех ящиков (по назначению) или папку одного ящика.
@@ -435,7 +445,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
     let mut sql = format!(
         "WITH p AS (
             SELECT m.id, m.account, m.folder, m.uid, m.date, m.from_name, m.from_addr, m.recipients, m.subject, m.seen, m.flagged,
-                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread, f.title, m.message_id, m.list_id
+                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread, f.title, m.message_id, m.list_id, m.encrypted
             FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder"
     );
     if fts.is_some() {
@@ -490,7 +500,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
                    MAX(p.flagged) OVER (PARTITION BY p.grp) AS any_flagged, MAX(p.attachments) OVER (PARTITION BY p.grp) AS any_att
             FROM p WINDOW w AS (PARTITION BY p.grp ORDER BY p.date DESC, p.id DESC)
         )
-        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread, title, message_id, list_id
+        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread, title, message_id, list_id, encrypted
         FROM g WHERE rn = 1",
     );
     if let Some((date, id)) = before {
@@ -527,6 +537,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
             place: r.get(16)?,
             message_id: r.get(17)?,
             list: r.get(18)?,
+            encrypted: r.get(19)?,
         };
         Ok((row, r.get::<_, String>(14)?, r.get::<_, i64>(15)?))
     })?;
@@ -759,11 +770,13 @@ pub struct Stored {
     pub list: Option<String>,
     pub unsubscribe: Option<String>,
     pub one_click: bool,
+    /// Письмо зашифровано.
+    pub encrypted: bool,
 }
 
 pub fn stored(db: &Connection, id: i64) -> Result<Option<Stored>> {
     db.query_row(
-        "SELECT m.id, m.account, m.folder, f.role, m.uid, m.date, m.subject, m.seen, m.flagged, m.answered, m.message_id, m.list_id, m.unsub, m.one_click
+        "SELECT m.id, m.account, m.folder, f.role, m.uid, m.date, m.subject, m.seen, m.flagged, m.answered, m.message_id, m.list_id, m.unsub, m.one_click, m.encrypted
          FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.id = ?1",
         [id],
         |r| {
@@ -781,6 +794,7 @@ pub fn stored(db: &Connection, id: i64) -> Result<Option<Stored>> {
                 list: r.get(11)?,
                 unsubscribe: r.get(12)?,
                 one_click: r.get(13)?,
+                encrypted: r.get(14)?,
             })
         },
     )
@@ -814,8 +828,34 @@ pub fn body(db: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
 
 /// Сохранить письмо целиком; его текст добавляется в указатель поиска, начало текста — в список.
 pub fn save_body(db: &mut Connection, id: i64, raw: &[u8], text: &str) -> Result<()> {
+    save_body_with(db, id, raw, &Indexed { text: text.to_string(), ..Default::default() })
+}
+
+/// Что взять из письма целиком для списка и поиска.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Indexed {
+    pub text: String,
+    /// Письмо зашифровано.
+    pub encrypted: bool,
+    /// Расшифровано: настоящая тема (снаружи у письма «...») и есть ли вложения внутри.
+    pub subject: Option<String>,
+    pub attachments: Option<bool>,
+}
+
+/// Письмо целиком: текст — в поиск и начало текста; у зашифрованного — ещё тема, вложения и отметка.
+pub fn save_body_with(db: &mut Connection, id: i64, raw: &[u8], ix: &Indexed) -> Result<()> {
+    let text = ix.text.as_str();
     let tx = db.transaction()?;
     tx.execute("INSERT OR REPLACE INTO mail_body (id, raw) VALUES (?1, ?2)", params![id, raw])?;
+    if ix.encrypted {
+        tx.execute("UPDATE mail_message SET encrypted = 1 WHERE id = ?1", [id])?;
+    }
+    if let Some(subject) = ix.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        tx.execute("UPDATE mail_message SET subject = ?2 WHERE id = ?1", params![id, subject])?;
+    }
+    if let Some(att) = ix.attachments {
+        tx.execute("UPDATE mail_message SET attachments = ?2 WHERE id = ?1", params![id, att])?;
+    }
     tx.execute("UPDATE mail_message SET snippet = ?2, body_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE id = ?1", params![id, snippet_of(text)])?;
     let head: Option<String> = tx
         .query_row(
@@ -828,6 +868,13 @@ pub fn save_body(db: &mut Connection, id: i64, raw: &[u8], text: &str) -> Result
         tx.execute("INSERT OR REPLACE INTO mail_fts (rowid, terms) VALUES (?1, ?2)", params![id, index_text(&format!("{head} {text}"))])?;
     }
     tx.commit()
+}
+
+/// Зашифрованные письма, загруженные целиком, — расшифровать заново, когда появился свой ключ.
+pub fn encrypted_bodies(db: &Connection) -> Result<Vec<(i64, Vec<u8>)>> {
+    let mut st = db.prepare("SELECT m.id, b.raw FROM mail_message m JOIN mail_body b ON b.id = m.id WHERE m.encrypted = 1")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
 }
 
 /// Начало текста для списка и свёрнутых писем цепочки: в одну строку, без цитат, строки «…пишет:» и подписи.

@@ -151,6 +151,9 @@ fn draft(app: &AppHandle, state: &AppState, accounts: &[Account], visible: &[Str
                 let raw = maildb::body(st.conn(), s.id).map_err(err)?.ok_or("Письма, на которое отвечаем, ещё нет на устройстве целиком — сначала прочитайте его (mail_read)")?;
                 (s, raw)
             };
+            if s.encrypted || yashik_core::crypt::is_encrypted(&raw) {
+                return Err("Письмо зашифровано — отвечать на него человек будет сам, в «Ящике»".into());
+            }
             let a = accounts.iter().find(|a| account::id_of(&a.email) == s.account).ok_or("Ящик этого письма отключён")?;
             let mut d = compose::reply(&letter::parse(&raw, false), a, s.id, false);
             d.body = format!("{body}{}", d.body);
@@ -178,7 +181,7 @@ fn draft(app: &AppHandle, state: &AppState, accounts: &[Account], visible: &[Str
     // Ответ, не ответ: адреса проверяет сборка письма.
     compose::parse_addresses(&d.to)?;
     let a = accounts.iter().find(|a| account::id_of(&a.email) == d.account).ok_or("Ящик отключён")?;
-    let built = compose::build(a, &d, &[], false, yashik_core::mailsync::now())?;
+    let built = compose::build(a, &d, &[], false, yashik_core::mailsync::now(), &Default::default())?;
     {
         let st = state.store()?;
         let folder = maildb::folder_with_role(st.conn(), &d.account, Role::Drafts).map_err(err)?.ok_or("У ящика нет папки «Черновики»")?;
