@@ -60,6 +60,10 @@ export type ArchiveChecked = { account: string; made: number; letters: number; f
 export type ArchiveInfo = { account: string; made: number; letters: number; folders: number };
 export type Restored = { added: number; skipped: number };
 
+/** Коннектор для приложения Claude: включён ли, можно ли черновики, какие ящики видит, что делал. */
+export type ClaudeAction = { at: number; tool: string; text: string };
+export type ClaudeStatus = { desktop: boolean; on: boolean; write: boolean; boxes: { account: string; email: string; visible: boolean }[]; actions: ClaudeAction[] };
+
 /** Своя папка ящика: имя на сервере и для экрана, сколько писем и непрочитанных. */
 export type BoxFolder = { email: string; account: string; name: string; title: string; role: string; total: number; unread: number };
 
@@ -185,6 +189,10 @@ const real = {
   plans: () => call<Plans>('plans'),
   boxFolders: () => call<BoxFolder[]>('box_folders'),
   backgroundGet: () => call<Background>('background_get'),
+  claudeStatus: () => call<ClaudeStatus>('claude_status'),
+  claudeSet: (on: boolean, write: boolean, boxes: string[]) => call<ClaudeStatus>('claude_set', { on, write, boxes }),
+  claudeBundle: () => call<string>('claude_bundle'),
+  onClaude: async (listener: (a: ClaudeAction) => void) => (await import('@tauri-apps/api/event')).listen<ClaudeAction>('claude', (ev) => listener(ev.payload)),
   // Архив ящика: сделать, выбрать файл, проверить, что в нём, восстановить, показать в папке.
   archiveMake: (account: string, password: string) => call<ArchiveDone>('archive_make', { account, password }),
   archivePick: () => call<string | null>('archive_pick'),

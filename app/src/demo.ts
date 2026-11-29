@@ -55,6 +55,24 @@ let accounts: AccountView[] = [];
 // Сколько писем хранить целиком (настройка устройства).
 let keep: Keep = 'month';
 
+// Коннектор для Claude (в демо — как на компьютере, с примером обращений).
+let claudeOn = false;
+let claudeWrite = false;
+let claudeBoxes: string[] | null = null;
+const claude = () => ({
+  desktop: true,
+  on: claudeOn,
+  write: claudeWrite,
+  boxes: accounts.map((a) => ({ account: a.id, email: a.email, visible: claudeBoxes === null || claudeBoxes.includes(a.id) })),
+  actions: claudeOn
+    ? [
+        { at: Math.floor(Date.now() / 1000) - 120, tool: 'mail_draft', text: 'Claude подготовил черновик «Re: Отчёт за ноябрь»' },
+        { at: Math.floor(Date.now() / 1000) - 300, tool: 'mail_read', text: 'Claude прочитал письмо «Отчёт за ноябрь»' },
+        { at: Math.floor(Date.now() / 1000) - 320, tool: 'mail_search', text: 'Claude искал «отчёт ноябрь»' },
+      ]
+    : [],
+});
+
 // Уведомления и трей (в демо — как на компьютере).
 let background = { notify: true, tray: true as boolean | null, autostart: false as boolean | null };
 
@@ -308,6 +326,15 @@ export const demo: Api = {
   },
   plans: async () => ({ snoozes, laters }),
   backgroundGet: async () => background,
+  claudeStatus: async () => claude(),
+  claudeSet: async (on, write, boxes) => {
+    claudeOn = on;
+    claudeWrite = on && write;
+    claudeBoxes = boxes;
+    return claude();
+  },
+  claudeBundle: async () => 'Загрузки/Ящик для Claude.mcpb',
+  onClaude: quiet,
   archiveMake: async (account) => {
     await new Promise((r) => setTimeout(r, 500));
     return { path: `Загрузки/Ящик — ${account} — ${new Date().toISOString().slice(0, 10)}.zip`, letters: 1240, folders: 7, bytes: 214_000_000 };

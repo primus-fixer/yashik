@@ -23,6 +23,7 @@ pub mod later;
 pub mod letter;
 /// Письма в базе: папки, заголовки, указатель поиска.
 pub mod maildb;
+pub mod mcp;
 /// Загрузка ящика с сервера.
 pub mod mailsync;
 /// Действия с письмами на сервере.

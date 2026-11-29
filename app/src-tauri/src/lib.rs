@@ -13,6 +13,7 @@ use tauri::{Manager, State};
 mod cloud;
 mod lan;
 mod archive;
+mod claude;
 mod background;
 mod letters;
 mod mail;
@@ -160,6 +161,12 @@ pub(crate) fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// `yashik --mcp` — посредник коннектора для приложения Claude.
+#[cfg(desktop)]
+pub fn mcp_relay() -> i32 {
+    claude::relay()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -196,6 +203,9 @@ pub fn run() {
             lan::start(app.handle().clone());
             cloud::start(app.handle().clone());
             mail::start(app.handle().clone());
+            // Коннектор для приложения Claude — после того как база открыта.
+            #[cfg(desktop)]
+            claude::start(app.handle().clone(), dir.clone());
             // Значок в трее. Не вышло (на компьютере нет области значков; в Linux без libayatana-appindicator
             // библиотека значков падает, а не возвращает ошибку) — «Ящик» работает и без него.
             #[cfg(desktop)]
@@ -276,6 +286,9 @@ pub fn run() {
             mail::box_folders,
             background::background_get,
             archive::archive_make,
+            claude::claude_status,
+            claude::claude_set,
+            claude::claude_bundle,
             archive::archive_pick,
             archive::archive_check,
             archive::archive_info,
