@@ -503,6 +503,9 @@ export const demo: Api = {
     return r.list.startsWith('Хабр') ? { kind: 'sent', to: 'unsubscribe@habr.example', queued: false } : { kind: 'done' };
   },
   attachmentSave: async () => 'Загрузки/отчёт.pdf',
+  composeAttach: async (file) => ({ id: `demo-${Math.random().toString(16).slice(2)}`, name: file.name, mime: file.type || 'application/octet-stream', size: file.size }),
+  composeAttachPaths: async () => [],
+  composeDetach: async () => undefined,
   letterDelete: async (id) => {
     const row = SAMPLE[id - 1];
     if (!row) return [];

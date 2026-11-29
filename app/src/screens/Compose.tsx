@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { store, stored } from '@primus-fixer/kit/ui';
-import { api, message, type AccountView, type Draft, type KeysView, type Later, type Person, type Template } from '../api';
+import { api, inApp, isMobileApp, message, type AccountView, type Draft, type FileRef, type KeysView, type Later, type Person, type Template } from '../api';
 import { htmlToText, insertTemplate, ownEnd, swapSignature, textToHtml } from '../rich';
 import { Header, Icon } from '../ui';
 import Editor from './Editor';
@@ -13,6 +13,11 @@ type Props = {
   onClose: () => void;
   toast: (text: string) => void;
 };
+
+/** Сколько весит файл: «180 КБ», «2,4 МБ». */
+const size = (n: number) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} КБ` : `${(n / 1024 / 1024).toFixed(1).replace('.', ',')} МБ`);
+/** Больше — многие почтовые серверы письмо не примут. */
+const BIG = 25 * 1024 * 1024;
 
 /** Последний адрес в строке «Кому» — то, что сейчас набирают. */
 const lastChunk = (s: string) => s.split(/[,;]/).pop()?.trim() ?? '';
@@ -91,6 +96,10 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
   const [keys, setKeys] = useState<KeysView | null>(null);
   const touched = useRef(draft.encrypt === true);
   const body = useRef<HTMLTextAreaElement>(null);
+  // Вложения: сколько файлов ещё добавляется; перетаскивают ли файлы в окно.
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [attaching, setAttaching] = useState(0);
+  const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
     api.accounts().then(setAccounts, () => undefined);
@@ -104,6 +113,59 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
   }, []);
 
   const set = (patch: Partial<Draft>) => setD((cur) => ({ ...cur, ...patch }));
+  const files = d.files ?? [];
+  const total = files.reduce((n, f) => n + f.size, 0);
+  const added = (refs: FileRef[]) => setD((cur) => ({ ...cur, files: [...(cur.files ?? []), ...refs] }));
+  /** Вложить файлы (выбрали, вставили, перетащили в демо): каждый уходит в базу «Ящика» до отправки. */
+  const attach = (list: File[]) => {
+    for (const f of list) {
+      setAttaching((n) => n + 1);
+      api
+        .composeAttach(f)
+        .then((ref) => added([ref]), (e) => setError(message(e)))
+        .finally(() => setAttaching((n) => n - 1));
+    }
+  };
+  const detach = (f: FileRef) => {
+    setD((cur) => ({ ...cur, files: (cur.files ?? []).filter((x) => x.id !== f.id) }));
+    api.composeDetach(f.id).catch(() => undefined);
+  };
+  /** Закрыть письмо: его вложения в базе больше не нужны (отправленное и сохранённое письмо — с ними целиком). */
+  const close = () => {
+    for (const f of d.files ?? []) api.composeDetach(f.id).catch(() => undefined);
+    onClose();
+  };
+
+  // На компьютере файлы можно перетащить в окно письма: окно отдаёт пути, файлы читает «Ящик».
+  useEffect(() => {
+    if (!inApp || isMobileApp) return;
+    let live = true;
+    let off: (() => void) | undefined;
+    import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((e) => {
+          const p = e.payload;
+          if (p.type === 'enter' || p.type === 'over') setDragging(true);
+          else if (p.type === 'leave') setDragging(false);
+          else if (p.type === 'drop') {
+            setDragging(false);
+            if (p.paths.length) {
+              setAttaching((n) => n + 1);
+              api
+                .composeAttachPaths(p.paths)
+                .then(added, (err) => setError(message(err)))
+                .finally(() => setAttaching((n) => n - 1));
+            }
+          }
+        }),
+      )
+      .then((un) => (live ? (off = un) : un()), () => undefined);
+    return () => {
+      live = false;
+      off?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const rich = d.html != null;
   const text = () => (rich ? htmlToText(d.html ?? '') : d.body);
 
@@ -181,7 +243,7 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
     (kind === 'send' ? api.composeSend(out) : api.composeSave(out).then(() => null))
       .then((sent) => {
         toast(!sent ? 'Черновик сохранён' : sent.queued ? 'Нет связи — письмо уйдёт, когда она появится' : 'Письмо отправлено');
-        onClose();
+        close();
       })
       .catch((e) => setError(message(e)))
       .finally(() => setBusy(null));
@@ -194,7 +256,7 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
       .composeSendLater(rich ? { ...d, body: htmlToText(d.html ?? '') } : { ...d, html: null }, at)
       .then(() => {
         toast(`Письмо отправится ${whenText(at)}`);
-        onClose();
+        close();
       })
       .catch((e) => setError(message(e)))
       .finally(() => setBusy(null));
@@ -212,9 +274,26 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
   };
 
   const locked = busy !== null;
+  // Пока файл добавляется, отправить и сохранить нельзя — письмо ушло бы без него.
+  const waitFiles = attaching > 0;
   return (
-    <div className="stack compose">
-      <Header title={title} onBack={onClose} backLabel="Закрыть" />
+    <div
+      className="stack compose"
+      onDragOver={(e) => {
+        // Демо в браузере: файлы приходят обычным перетаскиванием (в приложении — событием окна).
+        if (inApp || !e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(e) => !inApp && e.currentTarget === e.target && setDragging(false)}
+      onDrop={(e) => {
+        if (inApp || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        setDragging(false);
+        attach([...e.dataTransfer.files]);
+      }}
+    >
+      <Header title={title} onBack={close} backLabel="Закрыть" />
       {planned && (
         <div className="letter-images">
           <span className="small muted">Письмо отправится {whenText(planned.at)} — с любого вашего устройства.</span>
@@ -227,7 +306,7 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
         className="stack-s"
         onSubmit={(e) => {
           e.preventDefault();
-          run('send');
+          if (!waitFiles) run('send');
         }}
       >
         {accounts.length > 1 && (
@@ -286,12 +365,64 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
             </div>
           )}
           {rich ? (
-            <Editor key={editorKey} html={d.html ?? ''} disabled={locked} focusStart={!!d.answers} onChange={(html) => set({ html })} />
+            <Editor key={editorKey} html={d.html ?? ''} disabled={locked} focusStart={!!d.answers} onChange={(html) => set({ html })} onFiles={attach} />
           ) : (
-            <textarea ref={body} className="input compose-body" rows={14} aria-label="Текст" value={d.body} disabled={locked} onChange={(e) => set({ body: e.target.value })} />
+            <textarea
+              ref={body}
+              className="input compose-body"
+              rows={14}
+              aria-label="Текст"
+              value={d.body}
+              disabled={locked}
+              onChange={(e) => set({ body: e.target.value })}
+              onPaste={(e) => {
+                // Вставили снимок экрана или файл — он становится вложением.
+                const list = [...e.clipboardData.files];
+                if (!list.length) return;
+                e.preventDefault();
+                attach(list);
+              }}
+            />
           )}
         </div>
-        {d.forward && <p className="small muted">Вложения исходного письма уйдут вместе с этим.</p>}
+        <div className="compose-files">
+          {files.length > 0 && (
+            <div className="file-chips" aria-label="Вложения">
+              {files.map((f) => (
+                <span key={f.id} className="file-chip">
+                  <Icon name="clip" size={14} />
+                  <span className="file-name" title={f.name}>
+                    {f.name}
+                  </span>
+                  <span className="muted">{size(f.size)}</span>
+                  <button type="button" className="file-x" aria-label={`Убрать «${f.name}»`} disabled={locked} onClick={() => detach(f)}>
+                    <Icon name="x" size={14} stroke={2} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <span className="compose-files-row">
+            <button type="button" className="link-btn" disabled={locked} onClick={() => fileInput.current?.click()}>
+              <Icon name="clip" size={16} /> Вложить файлы
+            </button>
+            {waitFiles && <span className="small muted">Добавляю…</span>}
+            {!waitFiles && files.length > 1 && <span className="small muted">Всего {size(total)}</span>}
+            {!isMobileApp && files.length === 0 && <span className="small muted">или перетащите их сюда</span>}
+          </span>
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              attach([...(e.target.files ?? [])]);
+              e.target.value = '';
+            }}
+          />
+          {total > BIG && <p className="small warn-text">Вложения больше 25 МБ — многие почтовые серверы такое письмо не примут. Большой файл лучше отправить ссылкой.</p>}
+        </div>
+        {dragging && <div className="drop-hint">Отпустите — файлы вложатся в письмо</div>}
         {keys && (keys.own || d.encrypt) && (
           <label className="cloud-check compose-lock">
             <input
@@ -315,16 +446,16 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
         )}
         {error && <p className="small warn-text">{error}</p>}
         <div className="key-actions">
-          <button type="submit" className="btn primary small" disabled={locked}>
+          <button type="submit" className="btn primary small" disabled={locked || waitFiles}>
             {busy === 'send' ? 'Отправляю…' : 'Отправить'}
           </button>
-          <button type="button" className="btn line small" disabled={locked} aria-expanded={picking} onClick={() => setPicking(!picking)}>
+          <button type="button" className="btn line small" disabled={locked || waitFiles} aria-expanded={picking} onClick={() => setPicking(!picking)}>
             {busy === 'later' ? 'Планирую…' : 'Позже'}
           </button>
-          <button type="button" className="btn line small" disabled={locked} onClick={() => run('save')}>
+          <button type="button" className="btn line small" disabled={locked || waitFiles} onClick={() => run('save')}>
             {busy === 'save' ? 'Сохраняю…' : 'В черновики'}
           </button>
-          <button type="button" className="link-btn" disabled={locked} onClick={onClose}>
+          <button type="button" className="link-btn" disabled={locked} onClick={close}>
             Отмена
           </button>
         </div>

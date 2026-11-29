@@ -7,6 +7,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use yashik_core::account::{self, Account};
 use yashik_core::compose::{self, Crypt, Draft};
+use yashik_core::files::{self, FileRef};
 use yashik_core::crypt::{self, Lock, Seal};
 use yashik_core::imap::Role;
 use yashik_core::letter::{self, Letter};
@@ -365,11 +366,15 @@ pub fn compose_new(state: State<'_, AppState>) -> Res<Draft> {
 pub async fn compose_reply(state: State<'_, AppState>, id: i64, mode: String) -> Res<Draft> {
     let (_, account, o) = opened_of(&state, id).await?;
     let l = letter::parse(&o.raw, false);
-    let draft = match mode.as_str() {
+    let mut draft = match mode.as_str() {
         "forward" => compose::forward(&l, &account, id),
         "all" => compose::reply(&l, &account, id, true),
         _ => compose::reply(&l, &account, id, false),
     };
+    // Пересылка — с вложениями письма: в новом письме их видно, лишние можно убрать.
+    if mode == "forward" {
+        draft.files = attachments_of(&state, &o.raw)?;
+    }
     // Подпись — после текста, перед цитатой.
     let sig = yashik_core::templates::signature(&*state.store()?, &draft.account);
     let body = yashik_core::templates::with_signature(&draft.body, &sig);
@@ -384,17 +389,82 @@ pub async fn compose_draft(state: State<'_, AppState>, id: i64) -> Res<Draft> {
     if let Some(error) = &o.seal.error {
         return Err(format!("Черновик зашифрован и не открылся: {error}"));
     }
-    Ok(Draft { encrypt: o.seal.encrypted, ..compose::from_draft(&letter::parse(&o.raw, false), &account, id) })
+    let files = attachments_of(&state, &o.raw)?;
+    Ok(Draft { encrypt: o.seal.encrypted, files, ..compose::from_draft(&letter::parse(&o.raw, false), &account, id) })
 }
 
-/// Ящик письма и вложения, которые с ним пересылаются.
+/// Ящик письма и его вложения (файлы из базы — добавленные, а у пересылки и черновика — их собственные).
 async fn prepare(state: &AppState, draft: &Draft) -> Res<(Account, Vec<(String, String, Vec<u8>)>)> {
-    let account: Account = state.store()?.get(account::KIND, &draft.account).map_err(err)?.ok_or("Ящик отправителя отключён — выберите другой")?;
-    let files = match draft.forward {
-        Some(id) => letter::attachments(&opened_of(state, id).await?.2.raw),
-        None => Vec::new(),
-    };
+    let st = state.store()?;
+    let account: Account = st.get(account::KIND, &draft.account).map_err(err)?.ok_or("Ящик отправителя отключён — выберите другой")?;
+    let files = files::load(st.conn(), &draft.files)?;
     Ok((account, files))
+}
+
+/// Вложения письма — файлами нового письма: их видно в письме и можно убрать по одному.
+fn attachments_of(state: &AppState, raw: &[u8]) -> Res<Vec<FileRef>> {
+    let all = letter::attachments(raw);
+    let st = state.store()?;
+    all.into_iter().map(|(name, mime, data)| files::add(st.conn(), &name, &mime, &data)).collect()
+}
+
+/// Имя из заголовка запроса: в кодировке URL (%D0%BE…), как его передаёт экран.
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Вложить файл в новое письмо: содержимое — телом запроса (без JSON, так быстрее для больших файлов), имя
+/// и тип — в заголовках `x-name` (в кодировке URL) и `x-mime`.
+#[tauri::command]
+pub fn compose_attach(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Res<FileRef> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("Файл не дошёл — попробуйте ещё раз".into());
+    };
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    files::add(state.store()?.conn(), &url_decode(&header("x-name")), &header("x-mime"), data)
+}
+
+/// Вложить файлы с диска (их перетащили в окно письма на компьютере).
+#[tauri::command]
+pub fn compose_attach_paths(state: State<'_, AppState>, paths: Vec<String>) -> Res<Vec<FileRef>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let path = std::path::Path::new(&p);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone());
+        let meta = std::fs::metadata(path).map_err(|e| format!("«{name}» не открылся: {e}"))?;
+        if meta.is_dir() {
+            return Err(format!("«{name}» — папка: вложить можно только файлы (папку можно сжать в ZIP)"));
+        }
+        if meta.len() > files::MAX_FILE as u64 {
+            return Err(format!("«{name}» больше 50 МБ — такие письма почтовые серверы не принимают; лучше дать ссылку на файл"));
+        }
+        // Файл читается до блокировки базы: большой файл не задерживает остальное.
+        let data = std::fs::read(path).map_err(|e| format!("«{name}» не прочитался: {e}"))?;
+        out.push(files::add(state.store()?.conn(), &name, "", &data)?);
+    }
+    Ok(out)
+}
+
+/// Убрать вложение из нового письма.
+#[tauri::command]
+pub fn compose_detach(state: State<'_, AppState>, id: String) -> Res<()> {
+    files::remove(state.store()?.conn(), &id).map_err(err)
 }
 
 /// Шифрование письма: заголовок Autocrypt своего ключа, а если письмо шифруется — ключи получателей (скрытой
@@ -757,7 +827,14 @@ pub fn contacts(state: State<'_, AppState>, prefix: String) -> Res<Vec<maildb::C
 
 #[cfg(test)]
 mod tests {
-    use super::safe_name;
+    use super::{safe_name, url_decode};
+
+    #[test]
+    fn names_come_url_encoded() {
+        assert_eq!(url_decode("%D0%BE%D1%82%D1%87%D1%91%D1%82%20(1).pdf"), "отчёт (1).pdf");
+        assert_eq!(url_decode("plain.txt"), "plain.txt");
+        assert_eq!(url_decode("100%25 %ZZ%"), "100% %ZZ%");
+    }
 
     #[test]
     fn names_from_senders_stay_inside_the_folder() {
