@@ -19,7 +19,9 @@ export default function BackgroundSection({ toast }: { toast: (text: string) => 
         <input type="checkbox" role="switch" aria-label="О новых письмах" checked={b?.notify ?? true} disabled={!b} onChange={(e) => set({ notify: e.target.checked })} />
         <span className="row-label">
           <span>О новых письмах</span>
-          <span className="small muted">Когда «Ящик» не на экране: от кого письмо и тема. О письмах, которые видно, — не уведомляет.</span>
+          <span className="small muted">
+            Когда «Ящик» не на экране: от кого письмо и тема. Яндекс, Gmail, Mail.ru и большинство серверов сообщают о новом письме сразу — уведомление приходит через несколько секунд.
+          </span>
         </span>
       </label>
       {b?.tray != null && (
