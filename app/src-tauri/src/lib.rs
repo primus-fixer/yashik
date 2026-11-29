@@ -304,6 +304,7 @@ pub fn run() {
             letters::letter_unsubscribe,
             letters::compose_keys,
             letters::letters_act,
+            letters::letters_undo,
             letters::attachment_open,
             letters::letter_save,
             letters::folder_read_all,

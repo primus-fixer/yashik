@@ -133,6 +133,8 @@ export type LetterView = {
 
 /** Действия с письмами списка и письма. */
 export type LetterAction = 'read' | 'unread' | 'flag' | 'unflag' | 'delete' | 'spam' | 'notspam' | 'move';
+/** Итог действия с письмами: сколько затронуто и номера действий для «Отменить» (у удаления и переноса). */
+export type Acted = { n: number; undo: number[] };
 /** Папка ящика, куда можно перенести письмо. */
 export type MoveTarget = { name: string; title: string; role: string };
 
@@ -254,7 +256,9 @@ const real = {
   letterLink: (url: string) => call<void>('letter_link', { url }),
   letterUnsubscribe: (id: number) => call<Unsubscribed>('letter_unsubscribe', { id }),
   /** Действие с письмами: в списке папки (place) строка — вся цепочка в этом месте. Возвращает, сколько писем затронуто. */
-  lettersAct: (ids: number[], place: Place | null, action: LetterAction, folder?: string) => call<number>('letters_act', { ids, place, action, folder: folder ?? null }),
+  lettersAct: (ids: number[], place: Place | null, action: LetterAction, folder?: string) => call<Acted>('letters_act', { ids, place, action, folder: folder ?? null }),
+  /** «Отменить» удаление или перенос: сколько отменено (0 — поздно, действие ушло на сервер). */
+  lettersUndo: (jobs: number[]) => call<number>('letters_undo', { jobs }),
   folderReadAll: (place: Place, lists: boolean | null) => call<number>('folder_read_all', { place, lists }),
   moveTargets: (account: string) => call<MoveTarget[]>('move_targets', { account }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
@@ -262,7 +266,8 @@ const real = {
   attachmentOpen: (id: number, index: number) => call<void>('attachment_open', { id, index }),
   /** Письмо целиком файлом .eml в «Загрузки»; возвращает путь. */
   letterSave: (id: number) => call<string>('letter_save', { id }),
-  letterDelete: (id: number) => call<void>('letter_delete', { id }),
+  /** Удалить письмо; возвращает номера действий для «Отменить». */
+  letterDelete: (id: number) => call<number[]>('letter_delete', { id }),
   letterFlag: (id: number, flag: 'seen' | 'flagged', on: boolean) => call<LetterView['flags']>('letter_flag', { id, flag, on }),
   // Новое письмо, ответ, пересылка, черновик.
   composeNew: () => call<Draft>('compose_new'),

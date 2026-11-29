@@ -321,11 +321,19 @@ pub async fn letter_save(app: AppHandle, state: State<'_, AppState>, id: i64) ->
 /// Удалить письмо: в «Корзину», а из «Корзины» — насовсем. Из списка оно пропадает сразу, на сервер
 /// удаление уходит очередью — и без связи тоже.
 #[tauri::command]
-pub fn letter_delete(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64) -> Res<()> {
+pub fn letter_delete(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64) -> Res<Vec<i64>> {
     let (stored, _, _) = locate(&state, id)?;
-    queue::delete(state.store()?.conn(), &stored).map_err(err)?;
+    // На сервер — через несколько секунд: пока на экране «Отменить», удаление можно отменить.
+    let job = queue::delete_at(state.store()?.conn(), &stored, yashik_core::mailsync::now() + queue::UNDO_SECS).map_err(err)?;
     mail.jobs();
-    Ok(())
+    Ok(vec![job])
+}
+
+/// «Отменить» удаление или перенос: действия, которые ещё не ушли на сервер, снимаются, письма возвращаются в
+/// список. Возвращает, сколько отменено (0 — уже поздно: действие началось).
+#[tauri::command]
+pub fn letters_undo(state: State<'_, AppState>, jobs: Vec<i64>) -> Res<usize> {
+    queue::undo(state.store()?.conn(), &jobs).map_err(err)
 }
 
 /// Поставить или снять отметку: `seen` — прочитано, `flagged` — важное.
@@ -639,11 +647,20 @@ pub async fn compose_save(state: State<'_, AppState>, mail: State<'_, Mail>, dra
     Ok(())
 }
 
+/// Итог действия с письмами: сколько затронуто и, если его можно отменить (удаление, перенос), — номера
+/// действий для «Отменить».
+#[derive(Serialize)]
+pub struct Acted {
+    n: usize,
+    undo: Vec<i64>,
+}
+
 /// Действие с письмами списка: read, unread, flag, unflag, delete, spam, notspam, move (в папку `folder`).
 /// `place` — место списка: строка там — вся цепочка в этом месте, действие — со всеми её письмами; без
-/// `place` (поиск по всей почте) — с самими письмами. Возвращает, сколько писем затронуто.
+/// `place` (поиск по всей почте) — с самими письмами. Удаление и перенос уходят на сервер через несколько
+/// секунд — пока их можно отменить.
 #[tauri::command]
-pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i64>, place: Option<crate::mail::Where>, action: String, folder: Option<String>) -> Res<usize> {
+pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i64>, place: Option<crate::mail::Where>, action: String, folder: Option<String>) -> Res<Acted> {
     let st = state.store()?;
     let db = st.conn();
     let place = place.map(crate::mail::place_of).transpose()?;
@@ -663,6 +680,8 @@ pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i
     let to_role = |s: &Stored, role: Role, name: &str| -> Res<String> {
         maildb::folder_with_role(db, &s.account, role).map_err(err)?.ok_or_else(|| format!("У ящика нет папки «{name}»"))
     };
+    let later = yashik_core::mailsync::now() + queue::UNDO_SECS;
+    let mut undo = Vec::new();
     let n = match action.as_str() {
         "read" => queue::flag_many(db, &letters, "\\Seen", true).map_err(err)?,
         "unread" => queue::flag_many(db, &letters, "\\Seen", false).map_err(err)?,
@@ -670,7 +689,7 @@ pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i
         "unflag" => queue::flag_many(db, &letters, "\\Flagged", false).map_err(err)?,
         "delete" => {
             for s in &letters {
-                queue::delete(db, s).map_err(err)?;
+                undo.push(queue::delete_at(db, s, later).map_err(err)?);
             }
             letters.len()
         }
@@ -680,7 +699,7 @@ pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i
             let (role, name) = if action == "spam" { (Role::Junk, "Спам") } else { (Role::Inbox, "Входящие") };
             let targets = letters.iter().map(|s| to_role(s, role, name)).collect::<Res<Vec<String>>>()?;
             for (s, to) in letters.iter().zip(&targets) {
-                queue::move_to(db, s, to).map_err(err)?;
+                undo.extend(queue::move_to_at(db, s, to, later).map_err(err)?);
             }
             letters.len()
         }
@@ -690,7 +709,7 @@ pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i
                 return Err("В папку переносятся письма одного ящика: у каждого ящика свои папки".into());
             }
             for s in &letters {
-                queue::move_to(db, s, &to).map_err(err)?;
+                undo.extend(queue::move_to_at(db, s, &to, later).map_err(err)?);
             }
             letters.len()
         }
@@ -698,7 +717,7 @@ pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i
     };
     drop(st);
     mail.jobs();
-    Ok(n)
+    Ok(Acted { n, undo })
 }
 
 /// Отметить прочитанными все письма места (`lists` — как у списка: только рассылки, без них или все).

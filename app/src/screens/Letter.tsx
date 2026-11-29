@@ -86,12 +86,12 @@ type BodyProps = {
   onBack: () => void;
   onCompose: (mode: Mode, id: number) => void;
   /** Письмо ушло с экрана: удалено или отложено — и что об этом сказать. */
-  onGone: (id: number, text: string) => void;
+  onGone: (id: number, text: string, undo?: number[]) => void;
   /** Отложенные письма — у такого письма вместо «Отложить» видно, когда оно вернётся. */
   plans: Plans | null;
   /** Письмо открылось — прочитано; отметки поменялись. */
   onFlags?: (id: number, flags: LetterView['flags']) => void;
-  toast: (text: string) => void;
+  toast: (text: string, undo?: number[]) => void;
   several: boolean;
   /** Заголовок письма в цепочке: нажатие сворачивает его. */
   head?: ReactNode;
@@ -137,10 +137,10 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, images]);
 
-  const act = (f: () => Promise<unknown>, done?: () => void) => {
+  const act = <T,>(f: () => Promise<T>, done?: (r: T) => void) => {
     setBusy(true);
     f()
-      .then(() => done?.())
+      .then((r) => done?.(r))
       .catch((e) => toast(message(e)))
       .finally(() => setBusy(false));
   };
@@ -154,11 +154,11 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
         onFlags?.(id, flags);
       }),
     );
-  const remove = () => l && act(() => api.letterDelete(id), () => onGone(id, 'Письмо удалено'));
+  const remove = () => l && act(() => api.letterDelete(id), (jobs) => onGone(id, 'Письмо удалено', jobs));
   const spam = () => {
     if (!l || ['drafts', 'sent', 'trash'].includes(l.role)) return;
     const back = l.role === 'junk';
-    act(() => api.lettersAct([id], null, back ? 'notspam' : 'spam'), () => onGone(id, back ? 'Письмо перенесено во «Входящие»' : 'Письмо перенесено в «Спам»'));
+    act(() => api.lettersAct([id], null, back ? 'notspam' : 'spam'), (r) => onGone(id, back ? 'Письмо перенесено во «Входящие»' : 'Письмо перенесено в «Спам»', r.undo));
   };
   useKeys(
     {
@@ -217,12 +217,12 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
               </button>
             )}
             {l.role === 'junk' ? (
-              <button type="button" role="menuitem" onClick={() => act(() => api.lettersAct([id], null, 'notspam'), () => onGone(id, 'Письмо перенесено во «Входящие»'))}>
+              <button type="button" role="menuitem" onClick={spam}>
                 <Icon name="inbox" size={18} /> Не спам
               </button>
             ) : (
               !['drafts', 'sent', 'trash'].includes(l.role) && (
-                <button type="button" role="menuitem" onClick={() => act(() => api.lettersAct([id], null, 'spam'), () => onGone(id, 'Письмо перенесено в «Спам»'))}>
+                <button type="button" role="menuitem" onClick={spam}>
                   <Icon name="spam" size={18} /> Это спам
                 </button>
               )
@@ -244,7 +244,7 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
           current={l.folder}
           busy={busy}
           onCancel={() => setMoving(false)}
-          onPick={(t, title) => act(() => api.lettersAct([id], null, 'move', t.name), () => onGone(id, `Письмо перенесено в «${title}»`))}
+          onPick={(t, title) => act(() => api.lettersAct([id], null, 'move', t.name), (r) => onGone(id, `Письмо перенесено в «${title}»`, r.undo))}
         />
       )}
       {snoozing && l && (
@@ -359,8 +359,8 @@ type Props = {
   /** Ответить, ответить всем, переслать — открыть новое письмо. */
   onCompose: (mode: Mode, id: number) => void;
   /** Цепочка опустела (письмо удалено или отложено) — вернуться к списку и сказать об этом. */
-  onGone: (text: string) => void;
-  toast: (text: string) => void;
+  onGone: (text: string, undo?: number[]) => void;
+  toast: (text: string, undo?: number[]) => void;
   /** Подключено несколько ящиков — показать, в каком письмо. */
   several: boolean;
 };
@@ -399,10 +399,10 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
     };
   }, [id]);
 
-  const gone = (lid: number, text: string) => {
+  const gone = (lid: number, text: string, undo?: number[]) => {
     const rest = (items ?? []).filter((l) => l.id !== lid);
-    if (rest.length === 0) return onGone(text);
-    toast(text);
+    if (rest.length === 0) return onGone(text, undo);
+    toast(text, undo);
     setItems(rest);
   };
   const flags = (lid: number, f: ThreadLetter['flags']) => setItems((list) => list && list.map((l) => (l.id === lid ? { ...l, flags: f } : l)));

@@ -77,7 +77,8 @@ type Props = {
   onBack?: () => void;
   /** Открыть письмо (черновик — продолжить). */
   onOpen: (row: MessageRow, role: string) => void;
-  toast: (text: string) => void;
+  /** Подсказка внизу; `undo` — номера действий для «Отменить». */
+  toast: (text: string, undo?: number[]) => void;
 };
 
 /** Строка списка: кто, тема, начало текста; когда, «важное», вложения. В поиске «везде» — ещё и папка. */
@@ -326,8 +327,8 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
     setActing(true);
     api
       .lettersAct(ids, grouped ? place : null, action, folder)
-      .then((n) => {
-        toast(done(n));
+      .then(({ n, undo }) => {
+        toast(done(n), undo);
         setSelected([]);
         setMovingSel(false);
         shown.current = 0;

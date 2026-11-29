@@ -62,7 +62,8 @@ function useWide(): boolean {
 export default function App() {
   const [route, setRoute] = useState<Route>(INBOX);
   const [history, setHistory] = useState<Route[]>([]);
-  const [toast, showToast] = useState<string | null>(null);
+  // Подсказка внизу; у удаления и переноса — «Отменить» (номера действий в очереди).
+  const [toast, showToast] = useState<{ text: string; undo?: number[] } | null>(null);
   // Пришли записи с другого устройства: экраны перечитывают данные.
   const [synced, setSynced] = useState(0);
   // Вход по PIN-коду: состояние, экран входа поверх всего, экраны «задать/сменить PIN».
@@ -108,14 +109,14 @@ export default function App() {
     );
   }, [showLock]);
   // Ответ «locked» от любой команды — не сообщение, а экран входа.
-  const setToast = useCallback((text: string | null) => (text === LOCKED ? goLocked() : showToast(text)), [goLocked]);
+  const setToast = useCallback((text: string | null, undo?: number[]) => (text === LOCKED ? goLocked() : showToast(text === null ? null : { text, undo: undo?.length ? undo : undefined })), [goLocked]);
 
   // Сначала — вход: с PIN-кодом данные приходят только после него.
   useEffect(() => {
     api.lockStatus().then(
       (st) => {
         setLock(st);
-        if (st.notice) showToast(st.notice);
+        if (st.notice) showToast({ text: st.notice });
         if (st.locked) showLock();
         else setReady(true);
       },
@@ -196,7 +197,8 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const id = window.setTimeout(() => showToast(null), 4500);
+    // С «Отменить» — 5 секунд: действие уходит на сервер через 7 (queue::UNDO_SECS), отмена успеет раньше.
+    const id = window.setTimeout(() => showToast(null), toast.undo ? 5000 : 4500);
     return () => window.clearTimeout(id);
   }, [toast]);
 
@@ -272,7 +274,25 @@ export default function App() {
   };
   // Клавиши на компьютере: C — написать, ? — подсказка «Клавиши» (кроме экрана нового письма и входа).
   const [keysOpen, setKeysOpen] = useState(false);
-  useKeys({ KeyC: () => write(), 'Shift+Slash': () => setKeysOpen(true) }, ready && !locked && route.name !== 'compose' && !keysOpen);
+  /** «Отменить»: действия, которые ещё не ушли на сервер, снимаются, письма возвращаются в список. */
+  const undo = (jobs: number[]) => {
+    showToast(null);
+    api.lettersUndo(jobs).then(
+      (n) => {
+        showToast({ text: n ? 'Отменено' : 'Уже не отменить: действие ушло на сервер' });
+        setMailRev((x) => x + 1);
+      },
+      (e) => setToast(message(e)),
+    );
+  };
+  useKeys(
+    {
+      KeyC: () => write(),
+      'Shift+Slash': () => setKeysOpen(true),
+      KeyZ: () => (toast?.undo ? undo(toast.undo) : false),
+    },
+    ready && !locked && route.name !== 'compose' && !keysOpen,
+  );
 
   /** Письмо из списка: черновик — продолжить писать, остальные — прочитать. */
   const open = (row: MessageRow, role: string) => {
@@ -328,8 +348,8 @@ export default function App() {
         several={accounts > 1}
         onBack={nav.back}
         onCompose={(mode, lid) => api.composeReply(lid, mode).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)))}
-        onGone={(text) => {
-          setToast(text);
+        onGone={(text, jobs) => {
+          setToast(text, jobs);
           nav.back();
         }}
         toast={setToast}
@@ -431,15 +451,23 @@ export default function App() {
           onDone={(st, text) => {
             setLock(st);
             setPinFlow(null);
-            showToast(text);
+            showToast({ text });
           }}
         />
       )}
-      {toast && (
-        <div className="toast" role="status" onClick={() => showToast(null)}>
-          {toast}
-        </div>
-      )}
+      {toast &&
+        (toast.undo ? (
+          <div className="toast with-action" role="status">
+            <span>{toast.text}</span>
+            <button type="button" className="toast-btn" onClick={() => undo(toast.undo ?? [])}>
+              Отменить
+            </button>
+          </div>
+        ) : (
+          <div className="toast" role="status" onClick={() => showToast(null)}>
+            {toast.text}
+          </div>
+        ))}
     </div>
   );
 }
