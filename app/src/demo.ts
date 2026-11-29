@@ -308,6 +308,19 @@ export const demo: Api = {
   },
   plans: async () => ({ snoozes, laters }),
   backgroundGet: async () => background,
+  archiveMake: async (account) => {
+    await new Promise((r) => setTimeout(r, 500));
+    return { path: `Загрузки/Ящик — ${account} — ${new Date().toISOString().slice(0, 10)}.zip`, letters: 1240, folders: 7, bytes: 214_000_000 };
+  },
+  archivePick: async () => `Загрузки/Ящик — ${accounts[0]?.email ?? 'ivan@yandex.ru'} — 2026-11-29.zip`,
+  archiveCheck: async () => ({ account: accounts[0]?.email ?? 'ivan@yandex.ru', made: Math.floor(Date.now() / 1000) - 3600, letters: 1240, folders: 7, bad: [] }),
+  archiveInfo: async () => ({ account: accounts[0]?.email ?? 'ivan@yandex.ru', made: Math.floor(Date.now() / 1000) - 3600, letters: 1240, folders: 7 }),
+  archiveRestore: async () => {
+    await new Promise((r) => setTimeout(r, 500));
+    return { added: 3, skipped: 1237 };
+  },
+  archiveReveal: async () => undefined,
+  onArchive: quiet,
   backgroundSet: async (change) => {
     const tray = change.tray ?? background.tray;
     background = { notify: change.notify ?? background.notify, tray, autostart: tray === false ? false : (change.autostart ?? background.autostart) };

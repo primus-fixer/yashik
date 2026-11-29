@@ -51,6 +51,15 @@ export type Plans = { snoozes: Snooze[]; laters: Later[] };
 /** Работа в фоне: уведомления о новых письмах; tray и autostart — только на компьютере (иначе null). */
 export type Background = { notify: boolean; tray: boolean | null; autostart: boolean | null };
 
+/** Ход долгой работы (загрузка писем, архив): папка, сколько сделано из скольких. */
+export type Progress = { account: string; folder: string; done: number; total: number; bodies: boolean };
+
+/** Архив ящика: готовый, проверенный, что в нём, итог восстановления. */
+export type ArchiveDone = { path: string; letters: number; folders: number; bytes: number };
+export type ArchiveChecked = { account: string; made: number; letters: number; folders: number; bad: string[] };
+export type ArchiveInfo = { account: string; made: number; letters: number; folders: number };
+export type Restored = { added: number; skipped: number };
+
 /** Своя папка ящика: имя на сервере и для экрана, сколько писем и непрочитанных. */
 export type BoxFolder = { email: string; account: string; name: string; title: string; role: string; total: number; unread: number };
 
@@ -176,6 +185,14 @@ const real = {
   plans: () => call<Plans>('plans'),
   boxFolders: () => call<BoxFolder[]>('box_folders'),
   backgroundGet: () => call<Background>('background_get'),
+  // Архив ящика: сделать, выбрать файл, проверить, что в нём, восстановить, показать в папке.
+  archiveMake: (account: string, password: string) => call<ArchiveDone>('archive_make', { account, password }),
+  archivePick: () => call<string | null>('archive_pick'),
+  archiveCheck: (path: string, password: string) => call<ArchiveChecked>('archive_check', { path, password }),
+  archiveInfo: (path: string, password: string) => call<ArchiveInfo>('archive_info', { path, password }),
+  archiveRestore: (account: string, path: string, password: string) => call<Restored>('archive_restore', { account, path, password }),
+  archiveReveal: (path: string) => call<void>('archive_reveal', { path }),
+  onArchive: async (listener: (p: Progress) => void) => (await import('@tauri-apps/api/event')).listen<Progress>('archive', (ev) => listener(ev.payload)),
   backgroundSet: (change: { notify?: boolean; tray?: boolean; autostart?: boolean }) => call<Background>('background_set', change),
   letterLink: (url: string) => call<void>('letter_link', { url }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),

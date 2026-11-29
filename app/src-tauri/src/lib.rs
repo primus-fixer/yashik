@@ -12,6 +12,7 @@ use tauri::{Manager, State};
 
 mod cloud;
 mod lan;
+mod archive;
 mod background;
 mod letters;
 mod mail;
@@ -165,7 +166,8 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])));
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
+        .plugin(tauri_plugin_dialog::init());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init()).plugin(tauri_plugin_barcode_scanner::init());
     builder
@@ -273,6 +275,12 @@ pub fn run() {
             mail::plans,
             mail::box_folders,
             background::background_get,
+            archive::archive_make,
+            archive::archive_pick,
+            archive::archive_check,
+            archive::archive_info,
+            archive::archive_restore,
+            archive::archive_reveal,
             background::background_set,
             letters::letter_link,
             letters::attachment_save,

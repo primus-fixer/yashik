@@ -38,6 +38,9 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 quick-xml = "0.42"
 # Старые письма: заголовки байтами windows-1251 и KOI8-R (та же библиотека, что внутри mail-parser).
 encoding_rs = "0.8"
+# Архив ящика: ZIP с письмами .eml (по желанию — с паролем, AES-256) и опись с SHA-256.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 # Проверка TLS: свой сертификат для сервера в тесте.
