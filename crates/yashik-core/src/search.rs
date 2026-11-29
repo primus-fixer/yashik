@@ -72,6 +72,44 @@ pub fn keys(text: &str) -> Vec<String> {
     words(text).iter().map(|w| key(&plain(w))).filter(|k| !k.is_empty()).collect()
 }
 
+/// Слова для поиска на сервере. IMAP ищет подстроку в исходном тексте письма, поэтому вместо ключей
+/// указателя — основа слова (без окончания: «отчёты» → «отчет», найдутся и «отчета», «отчетов») в нижнем
+/// регистре. Если слово набрано с «ё», ищется и вариант с «ё». Без учёта регистра серверы обязаны искать
+/// только латиницу, поэтому у кириллического слова есть и вариант с заглавной буквы — слово в начале
+/// предложения. Каждое слово — список вариантов (подходит любой).
+pub fn server_words(text: &str) -> Vec<Vec<String>> {
+    let ru = Stemmer::create(Algorithm::Russian);
+    let en = Stemmer::create(Algorithm::English);
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(|w| {
+            let lower = w.to_lowercase();
+            let cyrillic = lower.chars().any(|c| ('а'..='я').contains(&c) || c == 'ё');
+            let plain = lower.replace('ё', "е");
+            let stem = |word: &str| if cyrillic { ru.stem(word).into_owned() } else { en.stem(word).into_owned() };
+            // Слишком короткая основа найдёт что угодно — тогда ищется слово целиком.
+            let pick = |word: &str| {
+                let s = stem(word);
+                if s.chars().count() >= 3 { s } else { word.to_string() }
+            };
+            let mut bases = vec![pick(&plain)];
+            if lower != plain {
+                bases.push(pick(&lower));
+            }
+            let mut alts: Vec<String> = Vec::new();
+            for b in bases {
+                let capital: String = b.chars().take(1).flat_map(char::to_uppercase).chain(b.chars().skip(1)).collect();
+                for v in [b, capital] {
+                    if !alts.contains(&v) && (cyrillic || alts.is_empty()) {
+                        alts.push(v);
+                    }
+                }
+            }
+            alts
+        })
+        .collect()
+}
+
 /// Текст для указателя FTS5: ключи слов через пробел.
 pub fn index_text(text: &str) -> String {
     keys(text).join(" ")
@@ -586,5 +624,13 @@ mod tests {
         assert_eq!(find(&other_layout("ghbdtn").unwrap()), [3]);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn words_for_the_server() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(server_words("Отчёты за ноябрь"), [v(&["отчет", "Отчет", "отчёт", "Отчёт"]), v(&["за", "За"]), v(&["ноябр", "Ноябр"])]);
+        assert_eq!(server_words("invoices"), [vec!["invoic".to_string()]]);
+        assert!(server_words(" , ").is_empty());
     }
 }

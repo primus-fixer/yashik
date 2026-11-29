@@ -35,7 +35,16 @@ export type MessageRow = {
   snippet: string;
   /** Сколько писем в цепочке; у одиночного письма — 1. */
   count: number;
+  /** Папка письма: назначение (inbox, sent…) и название — для поиска «везде». */
+  role: string;
+  place: string;
 };
+
+/** Фильтры списка и поиска: везде (кроме «Спама» и «Корзины»), непрочитанные, важные, с вложениями, новее since. */
+export type Filter = { everywhere?: boolean; unread?: boolean; flagged?: boolean; attachments?: boolean; since?: number | null };
+
+/** Найденное поиском на сервере и ящики, где искать не получилось. */
+export type ServerFound = { rows: MessageRow[]; failed: [string, string][] };
 
 /** Письмо цепочки: кто, когда, начало текста; целиком — letterOpen. */
 export type ThreadLetter = {
@@ -132,7 +141,9 @@ const real = {
   accountUpdate: (change: { id: string; name: string; password: string }) => call<AccountView>('account_update', { change }),
   mailPage: (provider: Provider, page: 'password' | 'settings') => call<void>('mail_page', { provider, page }),
   // Письма.
-  messages: (place: Place, query: string, before: [number, number] | null) => call<MessagePage>('messages', { place, query, before }),
+  messages: (place: Place, query: string, before: [number, number] | null, filter?: Filter) => call<MessagePage>('messages', { place, query, before, filter }),
+  /** Поиск по тексту писем на серверах — и тех, что целиком на устройстве не хранятся. */
+  messagesServer: (place: Place, query: string, filter?: Filter) => call<ServerFound>('messages_server', { place, query, filter }),
   unread: () => call<Record<string, number>>('unread'),
   mailStatus: () => call<MailStatus>('mail_status'),
   storageGet: () => call<Storage>('storage_get'),

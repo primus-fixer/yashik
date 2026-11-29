@@ -11,7 +11,7 @@
 use crate::imap::{Folder, Role};
 use crate::search::{index_text, other_layout, Query};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -332,6 +332,9 @@ pub struct Row {
     pub snippet: String,
     /// Сколько писем в цепочке (столько покажет открытая цепочка); у одиночного письма — 1.
     pub count: u32,
+    /// Папка письма: назначение (inbox, sent…) и название — для поиска «везде».
+    pub role: String,
+    pub place: String,
 }
 
 /// Что показать: общую папку всех ящиков (по назначению) или папку одного ящика.
@@ -339,6 +342,25 @@ pub struct Row {
 pub enum Place {
     Role(Role),
     Folder { account: String, name: String },
+    /// Найденные на сервере: номера писем в базе.
+    Ids(Vec<i64>),
+}
+
+/// Фильтры списка и поиска.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct Filter {
+    /// По всей почте, а не только в этой папке (кроме «Спама» и «Корзины»).
+    #[serde(default)]
+    pub everywhere: bool,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub flagged: bool,
+    #[serde(default)]
+    pub attachments: bool,
+    /// Только письма новее (секунды Unix).
+    #[serde(default)]
+    pub since: Option<i64>,
 }
 
 /// Найденное: письма и, если по запросу ничего не было, а в другой раскладке нашлось, — каким запросом искали.
@@ -352,18 +374,23 @@ pub struct Page {
 /// Письма места, новые сверху; с запросом — только подходящие ([`crate::search`]). `before` — дата и номер
 /// последнего показанного письма: следующая страница начинается после него.
 pub fn list(db: &Connection, place: &Place, query: &str, before: Option<(i64, i64)>, limit: u32) -> Result<Page> {
+    list_filtered(db, place, query, &Filter::default(), before, limit)
+}
+
+/// То же с фильтрами: везде, непрочитанные, важные, с вложениями, за срок.
+pub fn list_filtered(db: &Connection, place: &Place, query: &str, filter: &Filter, before: Option<(i64, i64)>, limit: u32) -> Result<Page> {
     let q = Query::parse(query);
     if query.trim().is_empty() || q.is_empty() {
-        return Ok(Page { rows: rows(db, place, None, before, limit)?, switched: None });
+        return Ok(Page { rows: rows(db, place, None, filter, before, limit)?, switched: None });
     }
-    let found = rows(db, place, q.fts().as_deref(), before, limit)?;
+    let found = rows(db, place, q.fts().as_deref(), filter, before, limit)?;
     if !found.is_empty() || before.is_some() {
         return Ok(Page { rows: found, switched: None });
     }
     // Ничего — может, набрано не в той раскладке: «ghbdtn» = «привет».
     if let Some(other) = other_layout(query) {
         if let Some(expr) = Query::parse(&other).fts() {
-            let again = rows(db, place, Some(&expr), None, limit)?;
+            let again = rows(db, place, Some(&expr), filter, None, limit)?;
             if !again.is_empty() {
                 return Ok(Page { rows: again, switched: Some(other) });
             }
@@ -372,19 +399,19 @@ pub fn list(db: &Connection, place: &Place, query: &str, before: Option<(i64, i6
     Ok(Page { rows: Vec::new(), switched: None })
 }
 
-fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, i64)>, limit: u32) -> Result<Vec<Row>> {
+fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, before: Option<(i64, i64)>, limit: u32) -> Result<Vec<Row>> {
     let (from, to) = match place {
-        Place::Role(Role::Sent | Role::Drafts) => (false, true),
+        Place::Role(Role::Sent | Role::Drafts) if !filter.everywhere => (false, true),
         _ => (true, false),
     };
     // Без поиска — по цепочкам (кроме «Черновиков»); с поиском — по письмам, но одно письмо, лежащее в
     // нескольких папках (у Gmail — во «Входящих» и «Вся почта»), — одной строкой.
-    let by_thread = fts.is_none() && !matches!(place, Place::Role(Role::Drafts));
+    let by_thread = fts.is_none() && !filter.everywhere && !matches!(place, Place::Role(Role::Drafts) | Place::Ids(_));
     let key = if by_thread { "COALESCE(m.thread, m.id)" } else { "COALESCE(m.message_id, 'id:' || m.id)" };
     let mut sql = format!(
         "WITH p AS (
             SELECT m.id, m.account, m.folder, m.uid, m.date, m.from_name, m.from_addr, m.recipients, m.subject, m.seen, m.flagged,
-                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread
+                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread, f.title
             FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder"
     );
     if fts.is_some() {
@@ -393,6 +420,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
     sql.push_str(" WHERE m.hidden = 0 AND ");
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
     match place {
+        _ if filter.everywhere => sql.push_str("f.role NOT IN ('junk', 'trash')"),
         Place::Role(role) => {
             sql.push_str("f.role = ?");
             args.push(role_code(*role).to_string().into());
@@ -402,6 +430,26 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
             args.push(account.clone().into());
             args.push(name.clone().into());
         }
+        Place::Ids(ids) => {
+            sql.push_str(&format!("m.id IN ({})", vec!["?"; ids.len().max(1)].join(", ")));
+            if ids.is_empty() {
+                args.push(rusqlite::types::Value::Null);
+            }
+            args.extend(ids.iter().map(|i| rusqlite::types::Value::from(*i)));
+        }
+    }
+    if filter.unread {
+        sql.push_str(" AND m.seen = 0");
+    }
+    if filter.flagged {
+        sql.push_str(" AND m.flagged = 1");
+    }
+    if filter.attachments {
+        sql.push_str(" AND m.attachments = 1");
+    }
+    if let Some(since) = filter.since {
+        sql.push_str(" AND m.date >= ?");
+        args.push(since.into());
     }
     if let Some(expr) = fts {
         sql.push_str(" AND mail_fts MATCH ?");
@@ -413,7 +461,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
                    MAX(p.flagged) OVER (PARTITION BY p.grp) AS any_flagged, MAX(p.attachments) OVER (PARTITION BY p.grp) AS any_att
             FROM p WINDOW w AS (PARTITION BY p.grp ORDER BY p.date DESC, p.id DESC)
         )
-        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread
+        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread, title
         FROM g WHERE rn = 1",
     );
     if let Some((date, id)) = before {
@@ -446,6 +494,8 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, before: Option<(i64, 
             attachments: r.get(12)?,
             snippet: r.get(13)?,
             count: 1,
+            role: r.get(14)?,
+            place: r.get(16)?,
         };
         Ok((row, r.get::<_, String>(14)?, r.get::<_, i64>(15)?))
     })?;
@@ -550,6 +600,32 @@ pub fn thread(db: &Connection, id: i64) -> Result<Vec<ThreadItem>> {
         }
     }
     Ok(out.into_iter().map(|(i, _)| i).collect())
+}
+
+/// Номера писем в базе по номерам на сервере — для найденного поиском на сервере.
+pub fn ids_by_uids(db: &Connection, account: &str, folder: &str, uids: &[u32]) -> Result<Vec<i64>> {
+    let mut st = db.prepare_cached("SELECT id FROM mail_message WHERE account = ?1 AND folder = ?2 AND uid = ?3 AND hidden = 0")?;
+    let mut out = Vec::new();
+    for uid in uids {
+        if let Some(id) = st.query_row(params![account, folder, uid], |r| r.get(0)).optional()? {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Папки ящика для поиска на сервере: с назначением, одна по имени или все (кроме «Спама» и «Корзины»).
+pub fn search_folders(db: &Connection, account: &str, place: &Place, everywhere: bool) -> Result<Vec<String>> {
+    let names: Vec<String> = match place {
+        _ if everywhere => db
+            .prepare_cached("SELECT name FROM mail_folder WHERE account = ?1 AND selectable = 1 AND role NOT IN ('junk', 'trash') ORDER BY name")?
+            .query_map([account], |r| r.get(0))?
+            .collect::<Result<_>>()?,
+        Place::Role(role) => folder_with_role(db, account, *role)?.into_iter().collect(),
+        Place::Folder { account: a, name } if a == account => vec![name.clone()],
+        _ => Vec::new(),
+    };
+    Ok(names)
 }
 
 /// Сколько непрочитанных в общих папках — для меню.
@@ -975,5 +1051,35 @@ mod tests {
         db.execute("INSERT INTO mail_message (account, folder, uid) VALUES ('a', 'INBOX', 1)", []).unwrap();
         migrate(&db).unwrap();
         assert_eq!(db.query_row("SELECT COUNT(*) FROM mail_message", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn filters_and_search_everywhere() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Sent", Role::Sent), folder("Spam", Role::Junk)]).unwrap();
+        let mut unread = header(1, 300, "Счёт за ноябрь", "Бухгалтерия");
+        unread.attachments = true;
+        let mut flagged = header(2, 200, "Счёт за октябрь", "Бухгалтерия");
+        flagged.flags = Flags { seen: true, flagged: true, answered: false };
+        save_messages(&mut db, "a", "INBOX", &[unread, flagged]).unwrap();
+        save_messages(&mut db, "a", "Sent", &[Header { flags: Flags { seen: true, ..Default::default() }, ..header(1, 250, "Re: Счёт за ноябрь", "я") }]).unwrap();
+        save_messages(&mut db, "a", "Spam", &[header(1, 400, "Счёт выигрыша", "Лотерея")]).unwrap();
+        let inbox = Place::Role(Role::Inbox);
+        let subjects = |q: &str, f: Filter| list_filtered(&db, &inbox, q, &f, None, 10).unwrap().rows.into_iter().map(|r| (r.subject, r.place)).collect::<Vec<_>>();
+        let s = |a: &str| a.to_string();
+        assert_eq!(subjects("счёт", Filter::default()).len(), 2);
+        // Везде — и «Отправленные», но не «Спам»; у строки видно, из какой она папки.
+        assert_eq!(subjects("счёт", Filter { everywhere: true, ..Default::default() }), [(s("Счёт за ноябрь"), s("INBOX")), (s("Re: Счёт за ноябрь"), s("Sent")), (s("Счёт за октябрь"), s("INBOX"))]);
+        assert_eq!(subjects("", Filter { unread: true, ..Default::default() }), [(s("Счёт за ноябрь"), s("INBOX"))]);
+        assert_eq!(subjects("", Filter { flagged: true, ..Default::default() }), [(s("Счёт за октябрь"), s("INBOX"))]);
+        assert_eq!(subjects("счёт", Filter { attachments: true, ..Default::default() }), [(s("Счёт за ноябрь"), s("INBOX"))]);
+        assert_eq!(subjects("", Filter { since: Some(250), ..Default::default() }), [(s("Счёт за ноябрь"), s("INBOX"))]);
+        // Найденное на сервере — по номерам; пустой список — ничего.
+        let ids: Vec<i64> = list(&db, &inbox, "", None, 10).unwrap().rows.iter().map(|r| r.id).collect();
+        assert_eq!(list(&db, &Place::Ids(ids.clone()), "", None, 10).unwrap().rows.len(), 2);
+        assert!(list(&db, &Place::Ids(Vec::new()), "", None, 10).unwrap().rows.is_empty());
+        assert_eq!(ids_by_uids(&db, "a", "INBOX", &[2, 99]).unwrap().len(), 1);
+        assert_eq!(search_folders(&db, "a", &inbox, false).unwrap(), ["INBOX"]);
+        assert_eq!(search_folders(&db, "a", &inbox, true).unwrap(), ["INBOX", "Sent"]);
     }
 }
