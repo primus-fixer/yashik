@@ -21,11 +21,11 @@ getrandom = "0.3"
 # Загрузка писем в фоне: раз в 5 минут или по кнопке.
 tokio = { version = "1", features = ["sync", "time", "macros"] }
 yashik-core = { path = "../../crates/yashik-core" }
-# Общий модуль kit 0.12.1 (https://github.com/primus-fixer/kit): ключ базы в хранилище системы,
-# вход по PIN-коду, обмен по Wi-Fi и облако в приложении.
-kit-core = { git = "https://github.com/primus-fixer/kit", rev = "8fe923477d34668bbcb09a5c3355457332e78a18" }
-kit-secure = { git = "https://github.com/primus-fixer/kit", rev = "8fe923477d34668bbcb09a5c3355457332e78a18" }
-kit-tauri = { git = "https://github.com/primus-fixer/kit", rev = "8fe923477d34668bbcb09a5c3355457332e78a18" }
+# Общий модуль kit 0.13.0 (https://github.com/primus-fixer/kit): ключ базы в хранилище системы,
+# вход по PIN-коду, обмен по Wi-Fi и облако в приложении, значок в трее и запуск вместе с компьютером.
+kit-core = { git = "https://github.com/primus-fixer/kit", rev = "8dc81b18af5a3f5f4522140312af0bfef1b16cab" }
+kit-secure = { git = "https://github.com/primus-fixer/kit", rev = "8dc81b18af5a3f5f4522140312af0bfef1b16cab" }
+kit-tauri = { git = "https://github.com/primus-fixer/kit", rev = "8dc81b18af5a3f5f4522140312af0bfef1b16cab", features = ["tray"] }
 # Страницы почтовых служб и Яндекс ID (пароли приложений) открываются в браузере.
 tauri-plugin-opener = "2"
 # Уведомления о новых письмах — на компьютере и на телефоне.

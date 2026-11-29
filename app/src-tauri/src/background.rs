@@ -1,7 +1,8 @@
 //! Работа в фоне: уведомления о новых письмах и — на компьютере — значок в трее: закрытое окно не выключает
 //! «Ящик», почта проверяется дальше; выйти — из меню значка. Настройки у каждого устройства свои.
 //!
-//! Пока здесь, в «Ящике»; в kit — когда трей и уведомления понадобятся другому приложению.
+//! Значок, его меню и запуск вместе с компьютером — общие, из kit (`kit_tauri::tray`); здесь — что в меню
+//! у «Ящика», подсказка с числом непрочитанных и уведомления.
 
 use crate::{err, AppState, Res};
 use serde::Serialize;
@@ -27,6 +28,10 @@ const MODE: &str = "mail.android";
 
 /// Окно «Ящика» на виду: о письмах, которые и так видно, не уведомлять.
 static FRONT: AtomicBool = AtomicBool::new(true);
+
+/// Номер значка «Ящика» в трее.
+#[cfg_attr(mobile, allow(dead_code))]
+const TRAY: &str = "main";
 
 pub fn on_focus(app: &AppHandle, focused: bool) {
     FRONT.store(focused, Ordering::Relaxed);
@@ -88,7 +93,7 @@ fn on(state: &AppState, key: &str) -> bool {
 pub fn keep_running(app: &AppHandle) -> bool {
     #[cfg(desktop)]
     {
-        on(&app.state::<AppState>(), BACKGROUND) && app.tray_by_id("main").is_some()
+        on(&app.state::<AppState>(), BACKGROUND) && kit_tauri::tray::exists(app, TRAY)
     }
     #[cfg(mobile)]
     {
@@ -137,44 +142,22 @@ fn visible(app: &AppHandle) -> bool {
     app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
 }
 
-/// Подсказка значка в трее: «Ящик — 3 непрочитанных».
+/// Подсказка значка в трее: «Ящик — непрочитанных: 3».
 #[allow(unused_variables)]
 fn tooltip(app: &AppHandle, unread: u32) {
     #[cfg(desktop)]
-    if let Some(tray) = app.tray_by_id("main") {
-        let text = if unread == 0 { "Ящик".to_string() } else { format!("Ящик — непрочитанных: {unread}") };
-        let _ = tray.set_tooltip(Some(text));
-    }
+    kit_tauri::tray::tooltip(app, TRAY, &if unread == 0 { "Ящик".to_string() } else { format!("Ящик — непрочитанных: {unread}") });
 }
 
 /// Значок в трее: открыть «Ящик», проверить почту, выйти. Нажатие на значок — открыть окно.
 #[cfg(desktop)]
-pub fn tray(app: &AppHandle) -> tauri::Result<()> {
-    use crate::mail::Mail;
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let open = MenuItem::with_id(app, "open", "Открыть «Ящик»", true, None::<&str>)?;
-    let check = MenuItem::with_id(app, "check", "Проверить почту", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &check, &PredefinedMenuItem::separator(app)?, &quit])?;
-    let mut builder = TrayIconBuilder::with_id("main").tooltip("Ящик").menu(&menu).show_menu_on_left_click(false);
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => crate::show_main(app),
-            "check" => app.state::<Mail>().wake(),
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                crate::show_main(tray.app_handle());
-            }
-        })
-        .build(app)?;
-    Ok(())
+pub fn tray(app: &AppHandle) -> Res<()> {
+    let tray = kit_tauri::tray::Tray { id: TRAY, tooltip: "Ящик", open: "Открыть «Ящик»", items: &[("check", "Проверить почту")], quit: "Выйти" };
+    kit_tauri::tray::show(app, &tray, |app, item| {
+        if item == "check" {
+            app.state::<crate::mail::Mail>().wake();
+        }
+    })
 }
 
 /// Окно закрыли, а «Ящик» работает в фоне: один раз сказать, где он теперь.
@@ -231,8 +214,7 @@ pub fn apply_mode(app: &AppHandle) -> Res<()> {
 fn autostart_on(app: &AppHandle) -> Option<bool> {
     #[cfg(desktop)]
     {
-        use tauri_plugin_autostart::ManagerExt;
-        Some(app.autolaunch().is_enabled().unwrap_or(false))
+        Some(kit_tauri::tray::autostart_on(app))
     }
     #[cfg(mobile)]
     None
@@ -278,14 +260,10 @@ pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option
         state.store()?.set_meta(BACKGROUND, if t { "on" } else { "off" }).map_err(err)?;
     }
     #[cfg(desktop)]
-    {
-        use tauri_plugin_autostart::ManagerExt;
-        let auto = app.autolaunch();
-        if tray == Some(false) || autostart == Some(false) {
-            let _ = auto.disable();
-        } else if autostart == Some(true) {
-            auto.enable().map_err(|e| format!("Не получилось включить запуск вместе с компьютером: {e}"))?;
-        }
+    if tray == Some(false) || autostart == Some(false) {
+        kit_tauri::tray::set_autostart(&app, false)?;
+    } else if autostart == Some(true) {
+        kit_tauri::tray::set_autostart(&app, true)?;
     }
     #[cfg(mobile)]
     let _ = autostart;
