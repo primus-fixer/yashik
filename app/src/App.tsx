@@ -4,6 +4,8 @@ import { api, LOCKED, message, type Draft, type Later, type LockStatus, type Mai
 import { Icon, NAME, NAME_ACC } from './ui';
 import { shownFolders, type FolderId } from './folders';
 import Compose from './screens/Compose';
+import Keys from './screens/Keys';
+import { useKeys } from './keys';
 import Folder from './screens/Folder';
 import Letter from './screens/Letter';
 import Folders from './screens/Folders';
@@ -268,6 +270,10 @@ export default function App() {
     if (!accounts) return setToast('Сначала подключите ящик: Настройки → Ящики');
     api.composeNew().then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)));
   };
+  // Клавиши на компьютере: C — написать, ? — подсказка «Клавиши» (кроме экрана нового письма и входа).
+  const [keysOpen, setKeysOpen] = useState(false);
+  useKeys({ KeyC: () => write(), 'Shift+Slash': () => setKeysOpen(true) }, ready && !locked && route.name !== 'compose' && !keysOpen);
+
   /** Письмо из списка: черновик — продолжить писать, остальные — прочитать. */
   const open = (row: MessageRow, role: string) => {
     // Черновик, запланированный «отправить позже», открывается с этим сроком — его можно отменить.
@@ -415,6 +421,7 @@ export default function App() {
           })}
         </nav>
       )}
+      {keysOpen && !locked && <Keys onClose={() => setKeysOpen(false)} />}
       {locked && lock && <LockScreen key={lockKey} status={lock} api={api} names={{ name: NAME, nameAcc: NAME_ACC }} onUnlocked={onUnlocked} />}
       {pinFlow && !locked && (
         <PinFlow

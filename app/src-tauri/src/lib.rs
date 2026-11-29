@@ -183,6 +183,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            letters::clean_opened(app.handle());
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let db = dir.join("yashik.db");
@@ -303,6 +304,8 @@ pub fn run() {
             letters::letter_unsubscribe,
             letters::compose_keys,
             letters::letters_act,
+            letters::attachment_open,
+            letters::letter_save,
             letters::folder_read_all,
             letters::move_targets,
             keys::crypt_status,

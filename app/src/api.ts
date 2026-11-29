@@ -258,6 +258,10 @@ const real = {
   folderReadAll: (place: Place, lists: boolean | null) => call<number>('folder_read_all', { place, lists }),
   moveTargets: (account: string) => call<MoveTarget[]>('move_targets', { account }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
+  /** Открыть вложение программой компьютера (файлы, которые запускают программу, — нельзя). */
+  attachmentOpen: (id: number, index: number) => call<void>('attachment_open', { id, index }),
+  /** Письмо целиком файлом .eml в «Загрузки»; возвращает путь. */
+  letterSave: (id: number) => call<string>('letter_save', { id }),
   letterDelete: (id: number) => call<void>('letter_delete', { id }),
   letterFlag: (id: number, flag: 'seen' | 'flagged', on: boolean) => call<LetterView['flags']>('letter_flag', { id, flag, on }),
   // Новое письмо, ответ, пересылка, черновик.
@@ -286,6 +290,18 @@ export const api: Api = inApp ? real : demo;
 
 /** Телефон: в приложении на Android. */
 export const isMobileApp = inApp && /android|iphone|ipad/i.test(navigator.userAgent);
+
+/** Знаки, меняющие направление текста: ими подделывают имена файлов («счёт\u202Efdp.exe» — как «счётexe.pdf»). */
+const BIDI = /[\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]/g;
+/** Расширения файлов, которые запускают программу, — как в ядре (`letter::runs_code`): такие вложения не открываются. */
+const RUNS_CODE = new Set(
+  'exe com scr pif bat cmd msi msp mst msix msixbundle appx appxbundle ps1 psm1 psd1 vbs vbe js jse wsf wsh wsc hta cpl lnk url scf inf reg chm msc jar dll sys ocx gadget application appref-ms iso img vhd vhdx xll sh bash run bin command desktop appimage apk'.split(' '),
+);
+export const runsCode = (name: string): boolean => {
+  const n = name.replace(BIDI, '').trim().replace(/[. ]+$/, '');
+  const dot = n.lastIndexOf('.');
+  return dot > 0 && RUNS_CODE.has(n.slice(dot + 1).toLowerCase());
+};
 
 /** QR-код связи по Wi-Fi — камерой телефона. */
 export async function scanQr(): Promise<string> {

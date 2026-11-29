@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api, message, type LetterView, type Person, type Plans, type ThreadLetter } from '../api';
+import { api, isMobileApp, message, runsCode, type LetterView, type Person, type Plans, type ThreadLetter } from '../api';
+import { overlayOpen, useKeys } from '../keys';
 import { FOLDERS } from '../folders';
 import ListBand from './ListBand';
 import MovePicker from './MovePicker';
@@ -144,6 +145,33 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
       .finally(() => setBusy(false));
   };
 
+  // Клавиши одного письма (в цепочке у каждого письма свои кнопки): важное, непрочитанное, в папку, спам, удалить.
+  const flagToggle = () =>
+    l &&
+    act(() =>
+      api.letterFlag(id, 'flagged', !l.flags.flagged).then((flags) => {
+        setL({ ...l, flags });
+        onFlags?.(id, flags);
+      }),
+    );
+  const remove = () => l && act(() => api.letterDelete(id), () => onGone(id, 'Письмо удалено'));
+  const spam = () => {
+    if (!l || ['drafts', 'sent', 'trash'].includes(l.role)) return;
+    const back = l.role === 'junk';
+    act(() => api.lettersAct([id], null, back ? 'notspam' : 'spam'), () => onGone(id, back ? 'Письмо перенесено во «Входящие»' : 'Письмо перенесено в «Спам»'));
+  };
+  useKeys(
+    {
+      KeyS: () => void flagToggle(),
+      'Shift+KeyU': () => void (l && act(() => api.lettersAct([id], null, 'unread'), () => onGone(id, 'Письмо отмечено непрочитанным'))),
+      KeyV: () => void (l && l.role !== 'drafts' && setMoving(true)),
+      'Shift+Digit1': spam,
+      Delete: () => void remove(),
+      'Shift+Digit3': () => void remove(),
+    },
+    single && !!l && !busy,
+  );
+
   const snoozed = l?.message_id ? plans?.snoozes.find((z) => z.message_id === l.message_id && z.account === l.account.toLowerCase()) : undefined;
   const canSnooze = !!l?.message_id && !snoozed && !['trash', 'junk', 'drafts'].includes(l.role);
   const tools = l && (
@@ -159,18 +187,11 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
         aria-label={l.flags.flagged ? 'Снять отметку «важное»' : 'Отметить важным'}
         aria-pressed={l.flags.flagged}
         disabled={busy}
-        onClick={() =>
-          act(() =>
-            api.letterFlag(id, 'flagged', !l.flags.flagged).then((flags) => {
-              setL({ ...l, flags });
-              onFlags?.(id, flags);
-            }),
-          )
-        }
+        onClick={flagToggle}
       >
         <Icon name="star" size={22} style={l.flags.flagged ? { color: 'var(--work)', fill: 'currentColor' } : undefined} />
       </button>
-      <button type="button" className="icon-btn" aria-label={l.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} disabled={busy} onClick={() => act(() => api.letterDelete(id), () => onGone(id, 'Письмо удалено'))}>
+      <button type="button" className="icon-btn" aria-label={l.role === 'trash' ? 'Удалить насовсем' : 'Удалить'} disabled={busy} onClick={remove}>
         <Icon name="trash" size={22} />
       </button>
       <span className="menu-anchor" ref={anchor}>
@@ -185,6 +206,14 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
             {l.role !== 'drafts' && (
               <button type="button" role="menuitem" onClick={() => setMoving(true)}>
                 <Icon name="move" size={18} /> В папку…
+              </button>
+            )}
+            <button type="button" role="menuitem" onClick={() => act(() => api.letterSave(id).then((path) => toast(`Сохранено: ${path}`)))}>
+              <Icon name="download" size={18} /> Сохранить письмо (.eml)
+            </button>
+            {!isMobileApp && (
+              <button type="button" role="menuitem" onClick={() => window.setTimeout(() => window.print(), 50)}>
+                <Icon name="print" size={18} /> Напечатать
               </button>
             )}
             {l.role === 'junk' ? (
@@ -284,11 +313,21 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
                   <Icon name="clip" />
                   <span className="lines">
                     <span className="title">{a.name}</span>
-                    <span className="sub">{size(a.size)}</span>
+                    <span className="sub">
+                      {size(a.size)}
+                      {runsCode(a.name) && <span className="attach-warn"> · запускает программу — только сохранить</span>}
+                    </span>
                   </span>
-                  <button type="button" className="link-btn" disabled={busy} onClick={() => act(() => api.attachmentSave(id, a.index).then((path) => toast(`Сохранено: ${path}`)))}>
-                    Сохранить
-                  </button>
+                  <span className="attach-actions">
+                    {!isMobileApp && !runsCode(a.name) && (
+                      <button type="button" className="link-btn" disabled={busy} onClick={() => act(() => api.attachmentOpen(id, a.index))}>
+                        Открыть
+                      </button>
+                    )}
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => act(() => api.attachmentSave(id, a.index).then((path) => toast(`Сохранено: ${path}`)))}>
+                      Сохранить
+                    </button>
+                  </span>
                 </div>
               ))}
             </div>
@@ -368,6 +407,18 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
   };
   const flags = (lid: number, f: ThreadLetter['flags']) => setItems((list) => list && list.map((l) => (l.id === lid ? { ...l, flags: f } : l)));
   const toggle = (lid: number) => setOpen((o) => (o.includes(lid) ? o.filter((x) => x !== lid) : [...o, lid]));
+  // R, A, F — ответ на последнее письмо цепочки; U и Esc — к списку (Esc сначала закрывает меню и выборы).
+  const last = items?.[items.length - 1]?.id;
+  useKeys(
+    {
+      KeyR: () => void (last && onCompose('reply', last)),
+      KeyA: () => void (last && onCompose('all', last)),
+      KeyF: () => void (last && onCompose('forward', last)),
+      KeyU: () => onBack(),
+      Escape: () => (overlayOpen() ? false : onBack()),
+    },
+    !!items,
+  );
 
   if (error || !items)
     return (

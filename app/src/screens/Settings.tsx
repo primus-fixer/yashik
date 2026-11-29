@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { SCHEMES, type ThemeMode } from '@primus-fixer/kit/ui';
 import type { Nav } from '../App';
-import { api, inApp, message, type About } from '../api';
-import { Cut, NAME, Seg } from '../ui';
+import { api, inApp, isMobileApp, message, type About } from '../api';
+import Keys from './Keys';
+import { Cut, Icon, NAME, Seg } from '../ui';
 import AccountsSection from './Accounts';
 import CloudSection from './Cloud';
 import SecuritySection, { type Security } from './Security';
@@ -53,6 +54,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [keys, setKeys] = useState(false);
+
   return (
     <div className="stack settings">
       <h1 className="screen-title">Настройки</h1>
@@ -97,7 +100,13 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
           ]}
           onChange={setMode}
         />
+        {!isMobileApp && (
+          <button type="button" className="link-btn" onClick={() => setKeys(true)}>
+            <Icon name="keyboard" size={18} /> Клавиши — что можно делать с клавиатуры
+          </button>
+        )}
       </Cut>
+      {keys && <Keys onClose={() => setKeys(false)} />}
 
       <SecuritySection sec={security} />
 

@@ -204,7 +204,8 @@ pub fn letter_link(app: AppHandle, url: String) -> Res<()> {
 /// Имя файла от отправителя — безопасное: без путей и запрещённых знаков, не имя устройства Windows
 /// (`CON`, `NUL`…) и не длиннее, чем позволяют файловые системы (255 байт). Возвращает основу и расширение.
 fn safe_name(name: &str) -> (String, String) {
-    let cleaned: String = name.chars().map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    const BIDI: [char; 12] = ['\u{200E}', '\u{200F}', '\u{061C}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'];
+    let cleaned: String = name.chars().filter(|c| !BIDI.contains(c)).map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
     let trimmed = cleaned.trim().trim_matches('.').trim();
     let (stem, ext) = match trimmed.rsplit_once('.') {
         Some((s, e)) if !s.trim().is_empty() && !e.is_empty() && e.chars().count() <= 16 => (s.trim(), format!(".{e}")),
@@ -222,34 +223,99 @@ fn safe_name(name: &str) -> (String, String) {
     (stem, ext)
 }
 
-/// Сохранить вложение в «Загрузки» (имя не перезаписывает существующий файл) и показать его в папке.
-#[tauri::command]
-pub async fn attachment_save(app: AppHandle, state: State<'_, AppState>, id: i64, index: usize) -> Res<String> {
-    let (_, _, o) = opened_of(&state, id).await?;
-    let (name, _, data) = letter::attachment(&o.raw, index).ok_or("Вложения нет")?;
-    let dir = app.path().download_dir().map_err(|_| "Не найдена папка «Загрузки»".to_string())?;
-    std::fs::create_dir_all(&dir).map_err(err)?;
-    let (stem, ext) = safe_name(&name);
+/// Записать новый файл в папку: имя не перезаписывает существующий файл — «имя (2).pdf» и дальше.
+fn save_new(dir: &std::path::Path, name: &str, data: &[u8]) -> Res<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let (stem, ext) = safe_name(name);
     // Новый файл, а не поверх существующего: create_new не перезапишет, даже если файл появился только что.
     let mut n = 1;
-    let path = loop {
+    loop {
         let path = dir.join(if n == 1 { format!("{stem}{ext}") } else { format!("{stem} ({n}){ext}") });
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 use std::io::Write;
-                f.write_all(&data).map_err(|e| format!("Не удалось сохранить: {e}"))?;
-                break path;
+                f.write_all(data).map_err(|e| format!("Не удалось сохранить: {e}"))?;
+                return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
             Err(e) => return Err(format!("Не удалось сохранить: {e}")),
         }
-    };
+    }
+}
+
+/// Сохранить в «Загрузки» и показать файл в папке (на компьютере).
+fn save_download(app: &AppHandle, name: &str, data: &[u8]) -> Res<String> {
+    let dir = app.path().download_dir().map_err(|_| "Не найдена папка «Загрузки»".to_string())?;
+    let path = save_new(&dir, name, data)?;
     #[cfg(desktop)]
     {
         use tauri_plugin_opener::OpenerExt;
         let _ = app.opener().reveal_item_in_dir(&path);
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Сохранить вложение в «Загрузки» (имя не перезаписывает существующий файл) и показать его в папке.
+#[tauri::command]
+pub async fn attachment_save(app: AppHandle, state: State<'_, AppState>, id: i64, index: usize) -> Res<String> {
+    let (_, _, o) = opened_of(&state, id).await?;
+    let (name, _, data) = letter::attachment(&o.raw, index).ok_or("Вложения нет")?;
+    save_download(&app, &name, &data)
+}
+
+/// Папка открытых вложений: у каждого вложения своя подпапка, чтобы имя осталось как в письме. Чистится при
+/// каждом запуске «Ящика».
+#[cfg(desktop)]
+fn opened_dir(app: &AppHandle) -> Res<std::path::PathBuf> {
+    Ok(app.path().app_cache_dir().map_err(err)?.join("opened"))
+}
+
+/// Убрать вложения, открытые при прошлом запуске (файл, который ещё открыт в другой программе, останется).
+pub fn clean_opened(app: &AppHandle) {
+    #[cfg(desktop)]
+    if let Ok(dir) = opened_dir(app) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[cfg(mobile)]
+    let _ = app;
+}
+
+/// Открыть вложение программой, которая открывает такие файлы (на компьютере). Файл — только для чтения:
+/// правки в нём не потеряются молча, программа предложит сохранить копию. Файлы, которые запускают
+/// программу (.exe, .bat, .js…), не открываются — только «Сохранить».
+#[tauri::command]
+pub async fn attachment_open(app: AppHandle, state: State<'_, AppState>, id: i64, index: usize) -> Res<()> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, state, id, index);
+        Err("На телефоне вложение можно сохранить в «Загрузки»".into())
+    }
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let (_, _, o) = opened_of(&state, id).await?;
+        let (name, _, data) = letter::attachment(&o.raw, index).ok_or("Вложения нет")?;
+        if letter::runs_code(&name) {
+            return Err(format!("«{name}» запускает программу — такие файлы «Ящик» не открывает. Если доверяете отправителю, сохраните его и откройте сами"));
+        }
+        let dir = opened_dir(&app)?.join(yashik_core::new_id().map_err(err)?);
+        let path = save_new(&dir, &name, &data)?;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let mut perm = meta.permissions();
+            perm.set_readonly(true);
+            let _ = std::fs::set_permissions(&path, perm);
+        }
+        app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(|e| format!("Не удалось открыть: {e}"))
+    }
+}
+
+/// Сохранить письмо целиком файлом .eml в «Загрузки» — его откроет любая почтовая программа. Зашифрованное
+/// сохраняется как пришло, зашифрованным.
+#[tauri::command]
+pub async fn letter_save(app: AppHandle, state: State<'_, AppState>, id: i64) -> Res<String> {
+    let (stored, _, raw) = raw_of(&state, id).await?;
+    let subject = if stored.encrypted || stored.subject.trim().is_empty() { "Письмо".to_string() } else { stored.subject.clone() };
+    save_download(&app, &format!("{subject}.eml"), &raw)
 }
 
 /// Удалить письмо: в «Корзину», а из «Корзины» — насовсем. Из списка оно пропадает сразу, на сервер
@@ -688,6 +754,8 @@ mod tests {
         assert_eq!(name("CON.txt"), "_CON.txt");
         assert_eq!(name("nul"), "_nul");
         assert_eq!(name("console.txt"), "console.txt");
+        // Знак смены направления не прячет настоящее расширение: файл сохранится как «счётfdp.exe».
+        assert_eq!(safe_name("счёт\u{202E}fdp.exe"), ("счётfdp".into(), ".exe".into()));
         let (stem, ext) = safe_name(&format!("{}.docx", "я".repeat(300)));
         assert_eq!((stem.chars().count(), ext.as_str()), (100, ".docx"));
         assert!(stem.len() + ext.len() + " (999)".len() <= 255);

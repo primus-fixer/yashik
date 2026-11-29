@@ -21,6 +21,12 @@ export default function MovePicker({ account, current, busy, onPick, onCancel }:
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const key = (e: KeyboardEvent) => e.key === 'Escape' && !busy && onCancel();
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [busy, onCancel]);
+
+  useEffect(() => {
     setTargets(null);
     setError(null);
     api.moveTargets(account).then(setTargets, (e) => setError(message(e)));
