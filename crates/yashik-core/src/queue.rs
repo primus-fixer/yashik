@@ -30,8 +30,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub enum Job {
     /// Поставить или снять отметку: `\Seen`, `\Flagged`, `\Answered`.
     Flag { folder: String, uid: u32, flag: String, on: bool },
-    /// Перенести в другую папку (удалить — в «Корзину»).
-    Move { folder: String, uid: u32, to: String },
+    /// Перенести в другую папку (удалить — в «Корзину», отложить — в «Отложенные»; `create` — создать её).
+    Move {
+        folder: String,
+        uid: u32,
+        to: String,
+        #[serde(default)]
+        create: bool,
+    },
     /// Стереть из папки насовсем.
     Expunge { folder: String, uid: u32 },
     /// Положить письмо (`raw`) в папку с отметками; черновик — `(\Seen \Draft)`.
@@ -39,7 +45,22 @@ pub enum Job {
     /// Копия отправленного (`raw`) — в «Отправленные», если через 2 секунды её не положил туда сервер.
     Copy { folder: String, message_id: String },
     /// Отправить письмо: `raw` — без скрытой копии (так оно уходит), `copy` — со скрытой копией (так хранится).
-    Send { subject: String, recipients: Vec<String>, message_id: String, after: After },
+    /// `later` — запись «отправить позже», которую снять после отправки.
+    Send {
+        subject: String,
+        recipients: Vec<String>,
+        message_id: String,
+        after: After,
+        #[serde(default)]
+        later: Option<String>,
+    },
+    /// Вернуть отложенное письмо из «Отложенных» в папку `to` — непрочитанным.
+    Unsnooze { folder: String, message_id: String, to: String },
+    /// Стереть письмо с этим Message-ID из папки (письмо на потом, отправленное, — из «Черновиков»).
+    Purge { folder: String, message_id: String },
+    /// Отправить письмо на потом, запланированное на другом устройстве: взять его из «Черновиков», если в
+    /// «Отправленных» его ещё нет; скрытую копию — только в конверт.
+    SendDraft { drafts: String, sent: Option<String>, message_id: String, subject: String, later: String },
 }
 
 /// Что сделать, когда письмо ушло (или когда сервер его не принял).
@@ -53,6 +74,9 @@ pub struct After {
     pub answered: Option<Spot>,
     /// Черновик, который письмо заменило, — стереть.
     pub replaces: Option<Spot>,
+    /// Письмо на потом лежало в «Черновиках» этой папки — после отправки стереть его оттуда.
+    #[serde(default)]
+    pub purge_draft: Option<String>,
 }
 
 /// Письмо на сервере и в базе.
@@ -71,19 +95,34 @@ impl Spot {
 
 /// Действие в очередь. `message` — письмо в базе, которое оно удаляет (до ответа сервера оно скрыто).
 pub fn push(db: &Connection, account: &str, job: &Job, raw: Option<&[u8]>, copy: Option<&[u8]>, message: Option<i64>) -> rusqlite::Result<i64> {
+    push_at(db, account, job, raw, copy, message, 0)
+}
+
+/// То же, но не раньше `not_before` (секунды Unix) — письмо на потом.
+pub fn push_at(db: &Connection, account: &str, job: &Job, raw: Option<&[u8]>, copy: Option<&[u8]>, message: Option<i64>, not_before: i64) -> rusqlite::Result<i64> {
     let text = serde_json::to_string(job).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     db.execute(
-        "INSERT INTO mail_job (account, job, raw, copy, message, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![account, text, raw, copy, message, crate::mailsync::now()],
+        "INSERT INTO mail_job (account, job, raw, copy, message, created, not_before) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![account, text, raw, copy, message, crate::mailsync::now(), not_before],
     )?;
     Ok(db.last_insert_rowid())
+}
+
+/// Когда ближайшее действие, которое ждёт своего времени, — чтобы проснуться к нему.
+pub fn next_due(db: &Connection) -> rusqlite::Result<Option<i64>> {
+    db.query_row("SELECT MIN(not_before) FROM mail_job WHERE not_before > ?1", [crate::mailsync::now()], |r| r.get(0))
+}
+
+/// Снять из очереди письмо на потом (отменили или отправили иначе).
+pub fn drop_send(db: &Connection, message_id: &str) -> rusqlite::Result<usize> {
+    db.execute("DELETE FROM mail_job WHERE json_extract(job, '$.kind') = 'send' AND json_extract(job, '$.message_id') = ?1", [message_id])
 }
 
 /// Удалить письмо: в «Корзину», а из «Корзины» (или если её нет) — насовсем. На устройстве оно скрыто сразу.
 pub fn delete(db: &Connection, s: &Stored) -> rusqlite::Result<()> {
     let trash = maildb::folder_with_role(db, &s.account, Role::Trash)?;
     let job = match trash.filter(|t| s.role != Role::Trash && *t != s.folder) {
-        Some(to) => Job::Move { folder: s.folder.clone(), uid: s.uid, to },
+        Some(to) => Job::Move { folder: s.folder.clone(), uid: s.uid, to, create: false },
         None => Job::Expunge { folder: s.folder.clone(), uid: s.uid },
     };
     maildb::hide(db, s.id, true)?;
@@ -131,6 +170,9 @@ pub fn after_send(db: &Connection, account: &str, message_id: &str, copy: &[u8],
         maildb::hide(db, old.id, true)?;
         push(db, account, &Job::Expunge { folder: old.folder.clone(), uid: old.uid }, None, None, Some(old.id))?;
     }
+    if let Some(drafts) = &after.purge_draft {
+        push(db, account, &Job::Purge { folder: drafts.clone(), message_id: message_id.to_string() }, None, None, None)?;
+    }
     Ok(())
 }
 
@@ -140,7 +182,7 @@ pub fn queue_send(db: &Connection, account: &str, subject: &str, built: &Built, 
     if let Some(old) = &after.replaces {
         maildb::hide(db, old.id, true)?;
     }
-    let job = Job::Send { subject: subject.to_string(), recipients: built.recipients.clone(), message_id: built.message_id.clone(), after };
+    let job = Job::Send { subject: subject.to_string(), recipients: built.recipients.clone(), message_id: built.message_id.clone(), after, later: None };
     push(db, account, &job, Some(&built.raw), Some(copy), None)?;
     Ok(())
 }
@@ -180,8 +222,8 @@ struct Queued {
 fn next(db: &Connection, account: &str, after: i64) -> rusqlite::Result<Option<Queued>> {
     let row = db
         .query_row(
-            "SELECT id, job, raw, copy, message, tries, created FROM mail_job WHERE account = ?1 AND id > ?2 ORDER BY id LIMIT 1",
-            params![account, after],
+            "SELECT id, job, raw, copy, message, tries, created FROM mail_job WHERE account = ?1 AND id > ?2 AND not_before <= ?3 ORDER BY id LIMIT 1",
+            params![account, after, crate::mailsync::now()],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .optional()?;
@@ -256,6 +298,9 @@ fn describe(job: &Job, error: &str) -> String {
         Job::Move { .. } | Job::Expunge { .. } => format!("Письмо не удалилось: {error}"),
         Job::Flag { .. } => format!("Отметка не поставилась: {error}"),
         Job::Copy { .. } => format!("Копия письма не сохранилась в «Отправленных»: {error}"),
+        Job::Unsnooze { .. } => format!("Отложенное письмо не вернулось: {error}"),
+        Job::Purge { .. } => format!("Черновик отправленного письма не удалился: {error}"),
+        Job::SendDraft { subject, .. } => format!("Письмо «{}» не отправилось: {error}. Оно в «Черновиках».", if subject.is_empty() { "без темы" } else { subject }),
     }
 }
 
@@ -299,7 +344,15 @@ where
         };
         last = q.id;
         let step = match perform(&q, account, &mut session, &connect, &send).await {
-            Ok(()) => with_db(store, |db| finished(db, &id, &q)).map(|()| ran.done += 1),
+            Ok(()) => with_db(store, |db| finished(db, &id, &q)).map(|()| {
+                ran.done += 1;
+                // Письмо на потом ушло — запись «отправить позже» больше не нужна ни одному устройству.
+                if let Job::Send { later: Some(rec), .. } | Job::SendDraft { later: rec, .. } = &q.job {
+                    if let Ok(mut st) = store.lock() {
+                        let _ = st.delete(crate::later::LATER, rec);
+                    }
+                }
+            }),
             Err(Error::Other(e)) => with_db(store, |db| refused(db, &id, &q)).map(|()| ran.refused.push(describe(&q.job, &e))),
             Err(e) => {
                 let _ = with_db(store, |db| db.execute("UPDATE mail_job SET tries = tries + 1 WHERE id = ?1", [q.id]).map(|_| ()));
@@ -340,7 +393,58 @@ where
     let raw = || q.raw.as_deref().ok_or_else(|| Error::Other("в очереди нет самого письма".to_string()));
     match &q.job {
         Job::Flag { folder, uid, flag, on } => remote::set_flag(imap(session, connect).await?, server, folder, *uid, flag, *on).await,
-        Job::Move { folder, uid, to } => remote::move_to(imap(session, connect).await?, server, folder, *uid, to).await,
+        Job::Move { folder, uid, to, create } => {
+            let s = imap(session, connect).await?;
+            if *create {
+                remote::create_folder(s, server, to).await?;
+            }
+            remote::move_to(s, server, folder, *uid, to).await
+        }
+        Job::Unsnooze { folder, message_id, to } => {
+            let s = imap(session, connect).await?;
+            // Письма в «Отложенных» уже нет — его вернуло другое устройство или перенесли руками.
+            let Some(uid) = remote::find_message_id(s, server, folder, message_id).await?.first().copied() else { return Ok(()) };
+            remote::move_to(s, server, folder, uid, to).await?;
+            for uid in remote::find_message_id(s, server, to, message_id).await? {
+                remote::set_flag(s, server, to, uid, "\\Seen", false).await?;
+            }
+            Ok(())
+        }
+        Job::Purge { folder, message_id } => {
+            let s = imap(session, connect).await?;
+            for uid in remote::find_message_id(s, server, folder, message_id).await? {
+                remote::expunge(s, server, folder, uid).await?;
+            }
+            Ok(())
+        }
+        Job::SendDraft { drafts, sent, message_id, .. } => {
+            let s = imap(session, connect).await?;
+            // Уже в «Отправленных» — его отправило устройство, где письмо запланировали.
+            if let Some(sent) = sent {
+                if remote::has_message_id(s, server, sent, message_id).await? {
+                    return Ok(());
+                }
+            }
+            let Some(uid) = remote::find_message_id(s, server, drafts, message_id).await?.first().copied() else {
+                // В «Черновиках» его нет: отправили или удалили — отправлять нечего.
+                return Ok(());
+            };
+            let copy = remote::fetch(s, server, drafts, uid).await?;
+            let l = crate::letter::parse(&copy, false);
+            let recipients: Vec<String> = l.to.iter().chain(&l.cc).chain(&l.bcc).map(|p| p.addr.clone()).filter(|a| !a.is_empty()).collect();
+            if recipients.is_empty() {
+                return Err(Error::Other("в письме нет адресов".into()));
+            }
+            send(Built { raw: compose::without_bcc(&copy), message_id: message_id.clone(), recipients }).await?;
+            // Письмо ушло: копия — в «Отправленные», черновик — стереть. Не вышло — не страшно.
+            if let Some(sent) = sent {
+                let _ = remote::append(s, server, sent, "(\\Seen)", &copy).await;
+            }
+            for uid in remote::find_message_id(s, server, drafts, message_id).await.unwrap_or_default() {
+                let _ = remote::expunge(s, server, drafts, uid).await;
+            }
+            Ok(())
+        }
         Job::Expunge { folder, uid } => remote::expunge(imap(session, connect).await?, server, folder, *uid).await,
         Job::Append { folder, flags, .. } => remote::append(imap(session, connect).await?, server, folder, flags, raw()?).await,
         Job::Copy { folder, message_id } => {
@@ -370,7 +474,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::account::Server;
     use crate::compose::Draft;
@@ -384,8 +488,8 @@ mod tests {
     use tokio::net::TcpStream;
 
     /// Сервер SMTP aiosmtpd: письма — в папку maildir. Нет YASHIK_AIOSMTPD — проверка пропускается.
-    struct Smtp {
-        port: u16,
+    pub(crate) struct Smtp {
+        pub(crate) port: u16,
         dir: PathBuf,
         child: std::process::Child,
     }
@@ -398,7 +502,7 @@ mod tests {
         }
     }
 
-    fn smtp() -> Option<Smtp> {
+    pub(crate) fn smtp() -> Option<Smtp> {
         let python = std::env::var("YASHIK_AIOSMTPD").ok()?;
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let dir = std::env::temp_dir().join(format!("yashik-queue-smtp-{}", crate::new_id().unwrap()));
@@ -415,13 +519,19 @@ mod tests {
         Some(Smtp { port, dir, child })
     }
 
-    fn delivered(s: &Smtp) -> Vec<crate::letter::Letter> {
+    pub(crate) fn delivered_raw(s: &Smtp) -> Vec<Vec<u8>> {
+        std::thread::sleep(Duration::from_millis(300));
+        let Ok(dir) = std::fs::read_dir(s.dir.join("new")) else { return Vec::new() };
+        dir.map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect()
+    }
+
+    pub(crate) fn delivered(s: &Smtp) -> Vec<crate::letter::Letter> {
         std::thread::sleep(Duration::from_millis(300));
         let Ok(dir) = std::fs::read_dir(s.dir.join("new")) else { return Vec::new() };
         dir.map(|e| crate::letter::parse(&std::fs::read(e.unwrap().path()).unwrap(), false)).collect()
     }
 
-    fn store() -> (PathBuf, Mutex<Store>) {
+    pub(crate) fn store() -> (PathBuf, Mutex<Store>) {
         let dir = std::env::temp_dir().join(format!("yashik-queue-{}", crate::new_id().unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         let st = crate::open(&dir.join("yashik.db"), &[5u8; 32], "aaaa").unwrap();
@@ -493,7 +603,7 @@ mod tests {
             // Письмо без связи ждёт; со связью — уходит, копия ложится в «Отправленные», у исходного — «отвечено».
             let d = Draft { account: id.clone(), to: "julia@example.com".into(), subject: "Отчёт".into(), body: "Привет".into(), answers: Some(notice), ..Default::default() };
             let (built, copy) = compose::build_both(&account, &d, &[], mailsync::now()).unwrap();
-            let after = After { sent: Some("Sent".into()), drafts: Some("Sent".into()), answered: Some(Spot::of(&n)), replaces: None };
+            let after = After { sent: Some("Sent".into()), drafts: Some("Sent".into()), answered: Some(Spot::of(&n)), ..Default::default() };
             queue_send(store.lock().unwrap().conn(), &id, "Отчёт", &built, &copy, after.clone()).unwrap();
             assert_eq!(waiting().letters, 1);
             assert!(matches!(run(&store, &account, connect, no_net).await, Err(Error::Network(_))));

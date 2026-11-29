@@ -1,6 +1,6 @@
 // Демо в браузере (`npm run dev`): те же команды, что у приложения, но в памяти — для разработки экранов
 // без Tauri. Связи по Wi-Fi и облака здесь нет: разделы показывают, как они выглядят.
-import type { AccountView, Api, Draft, Keep, LetterView, LockStatus, MessageRow } from './api';
+import type { AccountView, Api, Draft, Keep, Later, LetterView, LockStatus, MessageRow, Snooze } from './api';
 import { providerOf } from './providers';
 import type { CloudStatus, LanView } from '@primus-fixer/kit/ui';
 
@@ -55,6 +55,10 @@ let accounts: AccountView[] = [];
 // Сколько писем хранить целиком (настройка устройства).
 let keep: Keep = 'month';
 
+// Отложенные и письма на потом (в приложении — записи kit на всех устройствах).
+let snoozes: Snooze[] = [];
+let laters: Later[] = [];
+
 // Письма-образцы для экранов: появляются, когда подключён хотя бы один ящик.
 const SAMPLE: [string, string, string, number, boolean, boolean, string, number][] = [
   ['inbox', 'Андрей Щукин', 'Re: Отчёт за ноябрь', 0.1, false, true, 'Добрый день! Во вложении — отчёт за ноябрь. Итоги — в таблице.', 3],
@@ -82,8 +86,18 @@ const sample = (): MessageRow[] =>
         count,
         role,
         place: role,
+        message_id: `demo-${i + 1}@example.com`,
       }))
+      // Отложенное пропадает из своей папки и лежит в «Отложенных».
+      .filter((r) => !snoozes.some((z) => z.message_id === r.message_id))
     : [];
+const sampleAll = (): MessageRow[] => {
+  const keep = snoozes;
+  snoozes = [];
+  const all = sample();
+  snoozes = keep;
+  return all;
+};
 
 /** Ранние письма цепочки «Отчёт за ноябрь» (последнее — письмо 1 из SAMPLE). */
 const EARLIER: { id: number; who: string; addr: string; role: string; hours: number; subject: string; text: string }[] = [
@@ -194,6 +208,13 @@ export const demo: Api = {
   },
   mailPage: async () => undefined,
   messages: async (place, query, _before, filter) => {
+    if (place.kind === 'folder') {
+      // «Отложенные» демо — отложенные письма; другие свои папки — пусто.
+      const all = accounts.length ? SAMPLE.map((_, i) => i + 1) : [];
+      const hidden = all.map((i) => `demo-${i}@example.com`).filter((m) => snoozes.some((z) => z.message_id === m));
+      const rows = place.name.startsWith('&BB4') ? sampleAll().filter((r) => hidden.includes(r.message_id ?? '')) : [];
+      return { rows, switched: null };
+    }
     const role = place.kind === 'role' ? place.role : '';
     const q = query.trim().toLowerCase();
     const f = filter ?? {};
@@ -211,7 +232,7 @@ export const demo: Api = {
   // На «сервере» демо — одно старое письмо, которого целиком на устройстве нет.
   messagesServer: async (_place, query) => {
     if (!accounts.length || !/отч|счёт|счет|report/i.test(query)) return { rows: [], failed: [] };
-    const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox' };
+    const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox', message_id: 'demo-900@example.com' };
     return { rows: [old], failed: [] };
   },
   unread: async () => {
@@ -266,6 +287,30 @@ export const demo: Api = {
     };
     return letter;
   },
+  letterSnooze: async (id, until) => {
+    const r = sample().find((x) => x.id === id);
+    if (!r || !r.message_id) throw 'Письма нет';
+    snoozes = [...snoozes, { account: r.account, message_id: r.message_id, folder: 'Отложенные', back_to: r.folder, until, subject: r.subject }];
+  },
+  letterUnsnooze: async (_account, messageId) => {
+    snoozes = snoozes.filter((z) => z.message_id !== messageId);
+  },
+  composeSendLater: async (d, at) => {
+    if (!d.to.trim() && !d.cc.trim() && !d.bcc.trim()) throw 'Кому отправить? Впишите адрес';
+    laters = [...laters, { account: d.account, message_id: `later-${at}@example.com`, at, device: 'demo', drafts: 'drafts', sent: 'sent', subject: d.subject }];
+    return at;
+  },
+  laterCancel: async (_account, messageId) => {
+    laters = laters.filter((l) => l.message_id !== messageId);
+  },
+  plans: async () => ({ snoozes, laters }),
+  boxFolders: async () =>
+    accounts.length
+      ? [
+          { email: accounts[0].email, account: accounts[0].id, name: 'Work', title: 'Работа', role: 'other', total: 12, unread: 2 },
+          { email: accounts[0].email, account: accounts[0].id, name: '&BB4EQgQ7BD4ENgQ1BD0EPQRLBDU-', title: 'Отложенные', role: 'other', total: snoozes.length, unread: 0 },
+        ]
+      : [],
   letterLink: async () => undefined,
   attachmentSave: async () => 'Загрузки/отчёт.pdf',
   letterDelete: async () => undefined,

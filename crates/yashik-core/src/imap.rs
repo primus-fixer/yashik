@@ -202,6 +202,38 @@ fn role(name: &str, title: &str, delimiter: Option<&str>, attrs: &[NameAttribute
     }
 }
 
+/// Имя папки в modified UTF-7 — обратное [`decode_utf7`]: «Отложенные» → «&BB4EQgQ7BD4ENgQ1BD0EPQRLBDU-».
+pub fn encode_utf7(s: &str) -> String {
+    use base64::Engine;
+    fn flush(buf: &mut Vec<u16>, out: &mut String) {
+        if buf.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = buf.iter().flat_map(|u| u.to_be_bytes()).collect();
+        out.push('&');
+        out.push_str(&base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes).replace('/', ","));
+        out.push('-');
+        buf.clear();
+    }
+    let mut out = String::new();
+    let mut buf: Vec<u16> = Vec::new();
+    for c in s.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut buf, &mut out);
+            if c == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(c);
+            }
+        } else {
+            let mut units = [0u16; 2];
+            buf.extend_from_slice(c.encode_utf16(&mut units));
+        }
+    }
+    flush(&mut buf, &mut out);
+    out
+}
+
 /// Имя папки из modified UTF-7 (RFC 3501, 5.1.3): «&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-» — «Отправленные».
 /// Испорченный кусок остаётся как есть.
 pub fn decode_utf7(s: &str) -> String {
@@ -245,6 +277,10 @@ pub(crate) mod tests {
         assert_eq!(decode_utf7("&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-"), "Отправленные");
         assert_eq!(decode_utf7("&BCAEMAQxBD4EQgQw-/&BB8EQAQ+BDUEOgRCBEs-"), "Работа/Проекты");
         assert_eq!(decode_utf7("Tom &- Jerry"), "Tom & Jerry");
+        for name in ["Отправленные", "Работа/Проекты", "Tom & Jerry", "Отложенные", "Inbox", "Фото 2026 🙂"] {
+            assert_eq!(decode_utf7(&encode_utf7(name)), name, "{name}");
+        }
+        assert_eq!(encode_utf7("Отправленные"), "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-");
         assert_eq!(decode_utf7("INBOX"), "INBOX");
         assert_eq!(decode_utf7("&broken"), "&broken");
         assert_eq!(decode_utf7("&%%%-x"), "&%%%-x");

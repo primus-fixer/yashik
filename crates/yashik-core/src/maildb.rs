@@ -85,6 +85,11 @@ pub fn migrate(db: &Connection) -> Result<()> {
             value INTEGER NOT NULL
         );",
     )?;
+    // Отправить позже: действие ждёт своего времени.
+    let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('mail_job') WHERE name = 'not_before'")?.exists([])?;
+    if !has {
+        db.execute_batch("ALTER TABLE mail_job ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0")?;
+    }
     // Версия 2 — цепочки: письмам, загруженным раньше, не хватает References. Письма на устройстве — копия
     // сервера, поэтому их проще загрузить заново, чем дописывать: заголовки придут со следующей проверкой почты.
     let version: i64 = db.query_row("SELECT value FROM mail_meta WHERE key = 'schema'", [], |r| r.get(0)).optional()?.unwrap_or(1);
@@ -335,6 +340,8 @@ pub struct Row {
     /// Папка письма: назначение (inbox, sent…) и название — для поиска «везде».
     pub role: String,
     pub place: String,
+    /// Message-ID — по нему у строки видно, что письмо отложено или запланировано.
+    pub message_id: Option<String>,
 }
 
 /// Что показать: общую папку всех ящиков (по назначению) или папку одного ящика.
@@ -411,7 +418,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
     let mut sql = format!(
         "WITH p AS (
             SELECT m.id, m.account, m.folder, m.uid, m.date, m.from_name, m.from_addr, m.recipients, m.subject, m.seen, m.flagged,
-                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread, f.title
+                   m.answered, m.attachments, m.snippet, f.role, {key} AS grp, COALESCE(m.thread, m.id) AS thread, f.title, m.message_id
             FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder"
     );
     if fts.is_some() {
@@ -461,7 +468,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
                    MAX(p.flagged) OVER (PARTITION BY p.grp) AS any_flagged, MAX(p.attachments) OVER (PARTITION BY p.grp) AS any_att
             FROM p WINDOW w AS (PARTITION BY p.grp ORDER BY p.date DESC, p.id DESC)
         )
-        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread, title
+        SELECT id, account, folder, uid, date, from_name, from_addr, recipients, subject, all_seen, any_flagged, answered, any_att, snippet, role, thread, title, message_id
         FROM g WHERE rn = 1",
     );
     if let Some((date, id)) = before {
@@ -496,6 +503,7 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
             count: 1,
             role: r.get(14)?,
             place: r.get(16)?,
+            message_id: r.get(17)?,
         };
         Ok((row, r.get::<_, String>(14)?, r.get::<_, i64>(15)?))
     })?;
@@ -628,6 +636,29 @@ pub fn search_folders(db: &Connection, account: &str, place: &Place, everywhere:
     Ok(names)
 }
 
+/// Своя папка ящика для экрана «Папки»: имя на сервере и для экрана, сколько писем и непрочитанных.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BoxFolder {
+    pub account: String,
+    pub name: String,
+    pub title: String,
+    pub role: String,
+    pub total: u32,
+    pub unread: u32,
+}
+
+/// Свои папки ящиков — всё, кроме общих («Входящие», «Отправленные», «Черновики», «Спам», «Корзина»).
+pub fn box_folders(db: &Connection) -> Result<Vec<BoxFolder>> {
+    let mut st = db.prepare(
+        "SELECT f.account, f.name, f.title, f.role, COUNT(m.id), COALESCE(SUM(m.seen = 0), 0)
+         FROM mail_folder f LEFT JOIN mail_message m ON m.account = f.account AND m.folder = f.name AND m.hidden = 0
+         WHERE f.selectable = 1 AND f.role NOT IN ('inbox', 'sent', 'drafts', 'junk', 'trash')
+         GROUP BY f.account, f.name ORDER BY f.account, f.title COLLATE NOCASE",
+    )?;
+    let rows = st.query_map([], |r| Ok(BoxFolder { account: r.get(0)?, name: r.get(1)?, title: r.get(2)?, role: r.get(3)?, total: r.get(4)?, unread: r.get(5)? }))?;
+    rows.collect()
+}
+
 /// Сколько непрочитанных в общих папках — для меню.
 pub fn unread(db: &Connection) -> Result<Vec<(String, u32)>> {
     let mut st = db.prepare(
@@ -666,11 +697,12 @@ pub struct Stored {
     pub date: i64,
     pub subject: String,
     pub flags: Flags,
+    pub message_id: Option<String>,
 }
 
 pub fn stored(db: &Connection, id: i64) -> Result<Option<Stored>> {
     db.query_row(
-        "SELECT m.id, m.account, m.folder, f.role, m.uid, m.date, m.subject, m.seen, m.flagged, m.answered
+        "SELECT m.id, m.account, m.folder, f.role, m.uid, m.date, m.subject, m.seen, m.flagged, m.answered, m.message_id
          FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.id = ?1",
         [id],
         |r| {
@@ -684,10 +716,16 @@ pub fn stored(db: &Connection, id: i64) -> Result<Option<Stored>> {
                 date: r.get(5)?,
                 subject: r.get(6)?,
                 flags: Flags { seen: r.get(7)?, flagged: r.get(8)?, answered: r.get(9)? },
+                message_id: r.get(10)?,
             })
         },
     )
     .optional()
+}
+
+/// Папка ящика по названию для экрана («Отложенные»), если она есть.
+pub fn folder_titled(db: &Connection, account: &str, title: &str) -> Result<Option<String>> {
+    db.query_row("SELECT name FROM mail_folder WHERE account = ?1 AND title = ?2 AND selectable = 1 LIMIT 1", params![account, title], |r| r.get(0)).optional()
 }
 
 /// Папка ящика с таким назначением («Черновики», «Отправленные»), если она есть.
@@ -1081,5 +1119,15 @@ mod tests {
         assert_eq!(ids_by_uids(&db, "a", "INBOX", &[2, 99]).unwrap().len(), 1);
         assert_eq!(search_folders(&db, "a", &inbox, false).unwrap(), ["INBOX"]);
         assert_eq!(search_folders(&db, "a", &inbox, true).unwrap(), ["INBOX", "Sent"]);
+    }
+
+    #[test]
+    fn own_folders_of_each_box() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Work", Role::Other), folder("&BB4EQgQ7BD4ENgQ1BD0EPQRLBDU-", Role::Other)]).unwrap();
+        db.execute("UPDATE mail_folder SET title = 'Отложенные' WHERE name LIKE '&%'", []).unwrap();
+        save_messages(&mut db, "a", "Work", &[header(1, 1, "один", "x"), Header { flags: Flags { seen: true, ..Default::default() }, ..header(2, 2, "два", "y") }]).unwrap();
+        let list = box_folders(&db).unwrap();
+        assert_eq!(list.iter().map(|f| (f.title.as_str(), f.total, f.unread)).collect::<Vec<_>>(), [("Work", 2, 1), ("Отложенные", 0, 0)]);
     }
 }

@@ -233,6 +233,18 @@ async fn prepare(state: &AppState, draft: &Draft) -> Res<(Account, Vec<(String, 
     Ok((account, files))
 }
 
+/// Черновик, который заменяет новое письмо, был запланирован «отправить позже» — отменить: иначе другое
+/// устройство отправит прежний вариант.
+fn cancel_replaced_plan(state: &AppState, draft: &Draft) -> Res<()> {
+    let Some(old) = draft.replaces else { return Ok(()) };
+    let mut st = state.store()?;
+    let mid = maildb::stored(st.conn(), old).map_err(err)?.and_then(|s| s.message_id);
+    if let Some(mid) = mid {
+        yashik_core::later::cancel_later(&mut st, &draft.account, &mid)?;
+    }
+    Ok(())
+}
+
 /// Где письмо на сервере и в базе — для действий после отправки.
 fn spot(state: &AppState, id: Option<i64>) -> Res<Option<Spot>> {
     let Some(id) = id else { return Ok(None) };
@@ -250,14 +262,14 @@ pub struct Sent {
 #[tauri::command]
 pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<Sent> {
     let (account, files) = prepare(&state, &draft).await?;
+    cancel_replaced_plan(&state, &draft)?;
     let (built, copy) = compose::build_both(&account, &draft, &files, now())?;
     let after = {
         let st = state.store()?;
         After {
             sent: maildb::folder_with_role(st.conn(), &draft.account, Role::Sent).map_err(err)?,
             drafts: maildb::folder_with_role(st.conn(), &draft.account, Role::Drafts).map_err(err)?,
-            answered: None,
-            replaces: None,
+            ..Default::default()
         }
     };
     let after = After { answered: spot(&state, draft.answers)?, replaces: spot(&state, draft.replaces)?, ..after };
@@ -276,10 +288,61 @@ pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, dra
     Ok(Sent { queued })
 }
 
+/// Отложить письмо до `until` (секунды Unix): вернётся в свою папку непрочитанным — на любом устройстве.
+#[tauri::command]
+pub fn letter_snooze(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, until: i64) -> Res<()> {
+    let (stored, _, _) = locate(&state, id)?;
+    if until <= now() {
+        return Err("Выберите время в будущем".into());
+    }
+    yashik_core::later::snooze(&mut *state.store()?, &stored, until)?;
+    mail.jobs();
+    Ok(())
+}
+
+/// Вернуть отложенное письмо сейчас.
+#[tauri::command]
+pub fn letter_unsnooze(state: State<'_, AppState>, mail: State<'_, Mail>, account: String, message_id: String) -> Res<()> {
+    yashik_core::later::unsnooze(&mut *state.store()?, &account::id_of(&account), &message_id)?;
+    mail.wake();
+    Ok(())
+}
+
+/// Отправить позже — в `at` (секунды Unix). Письмо ждёт в «Черновиках»; отправит это устройство, а если
+/// оно будет выключено — любое другое, без двойной отправки.
+#[tauri::command]
+pub async fn compose_send_later(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft, at: i64) -> Res<i64> {
+    if at <= now() {
+        return Err("Выберите время в будущем".into());
+    }
+    let (account, files) = prepare(&state, &draft).await?;
+    cancel_replaced_plan(&state, &draft)?;
+    let (built, copy) = compose::build_both(&account, &draft, &files, at)?;
+    let after = {
+        let st = state.store()?;
+        After {
+            sent: maildb::folder_with_role(st.conn(), &draft.account, Role::Sent).map_err(err)?,
+            drafts: maildb::folder_with_role(st.conn(), &draft.account, Role::Drafts).map_err(err)?,
+            ..Default::default()
+        }
+    };
+    let after = After { answered: spot(&state, draft.answers)?, replaces: spot(&state, draft.replaces)?, ..after };
+    yashik_core::later::send_later(&mut *state.store()?, &draft.account, draft.subject.trim(), &built, &copy, at, after)?;
+    mail.jobs();
+    Ok(at)
+}
+
+/// Отменить «отправить позже»: письмо остаётся обычным черновиком.
+#[tauri::command]
+pub fn later_cancel(state: State<'_, AppState>, account: String, message_id: String) -> Res<()> {
+    yashik_core::later::cancel_later(&mut *state.store()?, &account::id_of(&account), &message_id)
+}
+
 /// Сохранить черновик в «Черновики» ящика (он виден и в других почтовых программах). Без связи — очередью.
 #[tauri::command]
 pub async fn compose_save(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<()> {
     let (account, files) = prepare(&state, &draft).await?;
+    cancel_replaced_plan(&state, &draft)?;
     let built = compose::build(&account, &draft, &files, false, now())?;
     {
         let st = state.store()?;

@@ -315,3 +315,37 @@ select.chip {
 .server-search {
   padding-top: 4px;
 }
+
+/* Отложено до… / отправится… — строкой под темой, цветом действия. */
+
+.mail-row .lines .mail-plan {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--own);
+}
+
+/* Выбор срока: готовые варианты списком, своё время — полем. */
+
+.when-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.when-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 8px 4px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+}
+
+.when-item:first-child {
+  border-top: 0;
+}
