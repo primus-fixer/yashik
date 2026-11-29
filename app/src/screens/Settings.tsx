@@ -7,6 +7,7 @@ import AccountsSection from './Accounts';
 import CloudSection from './Cloud';
 import SecuritySection, { type Security } from './Security';
 import StorageSection from './Storage';
+import BackgroundSection from './Background';
 import WifiSection from './Wifi';
 
 type Props = {
@@ -47,6 +48,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
       <h1 className="screen-title">Настройки</h1>
 
       <AccountsSection onChange={onAccounts} toast={nav.toast} synced={synced} />
+
+      <BackgroundSection toast={nav.toast} />
 
       <StorageSection toast={nav.toast} synced={synced} />
 

@@ -659,6 +659,26 @@ pub fn box_folders(db: &Connection) -> Result<Vec<BoxFolder>> {
     rows.collect()
 }
 
+/// Новое письмо для уведомления.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fresh {
+    pub id: i64,
+    pub who: String,
+    pub subject: String,
+    pub date: i64,
+}
+
+/// Непрочитанные письма «Входящих», пришедшие на сервер позже `after` (секунды Unix), новые первыми, и сколько
+/// их всего.
+pub fn fresh_inbox(db: &Connection, after: i64, limit: u32) -> Result<(Vec<Fresh>, u32)> {
+    let cond = "FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
+         WHERE f.role = 'inbox' AND m.seen = 0 AND m.hidden = 0 AND m.date > ?1";
+    let total: u32 = db.query_row(&format!("SELECT COUNT(DISTINCT COALESCE(m.message_id, 'id:' || m.id)) {cond}"), [after], |r| r.get(0))?;
+    let mut st = db.prepare(&format!("SELECT m.id, CASE WHEN m.from_name <> '' THEN m.from_name ELSE m.from_addr END, m.subject, m.date {cond} ORDER BY m.date DESC LIMIT ?2"))?;
+    let rows = st.query_map(params![after, limit], |r| Ok(Fresh { id: r.get(0)?, who: r.get(1)?, subject: r.get(2)?, date: r.get(3)? }))?;
+    Ok((rows.collect::<Result<_>>()?, total))
+}
+
 /// Сколько непрочитанных в общих папках — для меню.
 pub fn unread(db: &Connection) -> Result<Vec<(String, u32)>> {
     let mut st = db.prepare(
@@ -1129,5 +1149,18 @@ mod tests {
         save_messages(&mut db, "a", "Work", &[header(1, 1, "один", "x"), Header { flags: Flags { seen: true, ..Default::default() }, ..header(2, 2, "два", "y") }]).unwrap();
         let list = box_folders(&db).unwrap();
         assert_eq!(list.iter().map(|f| (f.title.as_str(), f.total, f.unread)).collect::<Vec<_>>(), [("Work", 2, 1), ("Отложенные", 0, 0)]);
+    }
+
+    #[test]
+    fn fresh_letters_for_notifications() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Sent", Role::Sent)]).unwrap();
+        let mut read = header(3, 300, "прочитано", "x");
+        read.flags.seen = true;
+        save_messages(&mut db, "a", "INBOX", &[header(1, 100, "старое", "Юлия"), header(2, 200, "новое", "Андрей"), read]).unwrap();
+        save_messages(&mut db, "a", "Sent", &[header(1, 400, "моё", "я")]).unwrap();
+        let (list, total) = fresh_inbox(&db, 150, 10).unwrap();
+        assert_eq!((list.iter().map(|f| (f.who.as_str(), f.subject.as_str())).collect::<Vec<_>>(), total), (vec![("Андрей", "новое")], 1));
+        assert_eq!(fresh_inbox(&db, 0, 1).unwrap().1, 2);
     }
 }

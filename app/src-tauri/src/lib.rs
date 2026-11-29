@@ -12,6 +12,7 @@ use tauri::{Manager, State};
 
 mod cloud;
 mod lan;
+mod background;
 mod letters;
 mod mail;
 mod names;
@@ -150,7 +151,7 @@ fn about(state: State<'_, AppState>) -> Res<About> {
 
 /// Второй запуск: показать уже открытое окно.
 #[cfg(desktop)]
-fn show_main(app: &tauri::AppHandle) {
+pub(crate) fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -162,11 +163,14 @@ fn show_main(app: &tauri::AppHandle) {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])));
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init()).plugin(tauri_plugin_barcode_scanner::init());
     builder
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -190,13 +194,38 @@ pub fn run() {
             lan::start(app.handle().clone());
             cloud::start(app.handle().clone());
             mail::start(app.handle().clone());
+            // Значок в трее. Не вышло (на компьютере нет области значков; в Linux без libayatana-appindicator
+            // библиотека значков падает, а не возвращает ошибку) — «Ящик» работает и без него.
+            #[cfg(desktop)]
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| background::tray(app.handle()))) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("значок в трее не появился: {e}"),
+                Err(_) => eprintln!("значок в трее не появился: нет библиотеки значков"),
+            }
+            // Запуск вместе с компьютером — сразу в трей, без окна (если значок в трее есть).
+            #[cfg(desktop)]
+            if std::env::args().any(|a| a == "--hidden") && background::keep_running(app.handle()) {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                    background::on_focus(false);
+                }
+            }
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Свернули или вернулись: через 5 минут в фоне — блокировка (с PIN-кодом).
-            if let tauri::WindowEvent::Focused(focused) = event {
+            tauri::WindowEvent::Focused(focused) => {
                 guard::on_focus(window.app_handle(), *focused);
+                background::on_focus(*focused);
             }
+            // Закрыли окно, а «Ящик» работает в фоне — спрятать в трей: почта проверяется дальше.
+            tauri::WindowEvent::CloseRequested { api, .. } if background::keep_running(window.app_handle()) => {
+                api.prevent_close();
+                let _ = window.hide();
+                background::on_focus(false);
+                background::hidden_to_tray(window.app_handle());
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             guard::lock_status,
@@ -243,6 +272,8 @@ pub fn run() {
             letters::later_cancel,
             mail::plans,
             mail::box_folders,
+            background::background_get,
+            background::background_set,
             letters::letter_link,
             letters::attachment_save,
             letters::letter_delete,
