@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LockScreen, PinFlow, applyTheme, store, stored, type PinMode, type ThemeMode } from '@primus-fixer/kit/ui';
 import { api, LOCKED, message, type Draft, type Later, type LockStatus, type MailStatus, type MessageRow } from './api';
 import { Icon, NAME, NAME_ACC } from './ui';
-import { FOLDERS, type FolderId } from './folders';
+import { shownFolders, type FolderId } from './folders';
 import Compose from './screens/Compose';
 import Folder from './screens/Folder';
 import Letter from './screens/Letter';
@@ -25,12 +25,15 @@ export type Nav = {
 
 const INBOX: Route = { name: 'folder', id: 'inbox' };
 
-/** Меню слева на компьютере: общие папки, свои папки ящиков, настройки. */
-const MENU: { route: Route; label: string; icon: string }[] = [
-  ...FOLDERS.map((f) => ({ route: { name: 'folder', id: f.id } as Route, label: f.label, icon: f.icon })),
+/** Меню слева на компьютере: общие папки («Рассылки» — если они отдельно), свои папки ящиков, настройки. */
+const menu = (apart: boolean): { route: Route; label: string; icon: string }[] => [
+  ...shownFolders(apart).map((f) => ({ route: { name: 'folder', id: f.id } as Route, label: f.label, icon: f.icon })),
   { route: { name: 'folders' }, label: 'Папки', icon: 'folder' },
   { route: { name: 'settings' }, label: 'Настройки', icon: 'settings' },
 ];
+
+/** Непрочитанные в меню — у «Входящих», «Рассылок» и «Спама». */
+const COUNTED: Partial<Record<FolderId, string>> = { inbox: 'inbox', newsletters: 'newsletters', spam: 'junk' };
 
 /** Нижняя панель на телефоне: «Входящие», «Папки» (там остальные папки), «Настройки». */
 type Tab = 'inbox' | 'folders' | 'settings';
@@ -74,6 +77,8 @@ export default function App() {
   const [mail, setMail] = useState<MailStatus | null>(null);
   const [mailRev, setMailRev] = useState(0);
   const [unread, setUnread] = useState<Record<string, number>>({});
+  // Рассылки — отдельно от личных писем (настройка устройства).
+  const [apart, setApart] = useState(true);
   const [scheme, setScheme] = useState(() => stored('yashik.scheme', 'shield'));
   const [mode, setMode] = useState<ThemeMode>(() => stored('yashik.mode', 'system') as ThemeMode);
   const wide = useWide();
@@ -170,7 +175,22 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     api.unread().then(setUnread, () => undefined);
-  }, [ready, synced, accountsRev, mailRev]);
+  }, [ready, synced, accountsRev, mailRev, apart]);
+
+  useEffect(() => {
+    if (ready) api.listsGet().then(setApart, () => undefined);
+  }, [ready]);
+
+  /** Рассылки снова во «Входящих» — их папки больше нет: если она открыта, перейти во «Входящие». */
+  const changeApart = (on: boolean) => {
+    api.listsSet(on).then(
+      () => {
+        setApart(on);
+        setToast(on ? 'Рассылки — в своей папке' : 'Рассылки — во «Входящих», вместе с личными письмами');
+      },
+      (e) => setToast(message(e)),
+    );
+  };
 
   useEffect(() => {
     if (!toast) return;
@@ -266,10 +286,33 @@ export default function App() {
   if (!ready) body = <p className="muted">Открываю…</p>;
   else if (route.name === 'settings')
     body = (
-      <Settings scheme={scheme} setScheme={setScheme} mode={mode} setMode={setMode} nav={nav} security={security} onSynced={() => setSynced((n) => n + 1)} synced={synced} onAccounts={() => setAccountsRev((n) => n + 1)} />
+      <Settings
+        scheme={scheme}
+        setScheme={setScheme}
+        mode={mode}
+        setMode={setMode}
+        nav={nav}
+        security={security}
+        onSynced={() => setSynced((n) => n + 1)}
+        synced={synced}
+        onAccounts={() => setAccountsRev((n) => n + 1)}
+        apart={apart}
+        onApart={changeApart}
+      />
     );
   else if (route.name === 'folders')
-    body = <Folders wide={wide} accounts={accounts} synced={synced} mailRev={mailRev} onOpen={(id) => nav.go({ name: 'folder', id })} onOpenBox={(account, folder, title) => nav.go({ name: 'box', account, folder, title })} />;
+    body = (
+      <Folders
+        wide={wide}
+        accounts={accounts}
+        synced={synced}
+        mailRev={mailRev}
+        apart={apart}
+        unread={unread}
+        onOpen={(id) => nav.go({ name: 'folder', id })}
+        onOpenBox={(account, folder, title) => nav.go({ name: 'box', account, folder, title })}
+      />
+    );
   else if (route.name === 'letter')
     body = (
       <Letter
@@ -292,6 +335,7 @@ export default function App() {
         key={`${route.account}/${route.folder}`}
         id="inbox"
         box={{ account: route.account, name: route.folder, title: route.title }}
+        apart={apart}
         synced={synced}
         accounts={accounts}
         mail={mail}
@@ -303,9 +347,27 @@ export default function App() {
       />
     );
   else {
+    // Рассылки снова во «Входящих» — их отдельной папки нет.
+    const id = route.id === 'newsletters' && !apart ? 'inbox' : route.id;
     // На телефоне все папки, кроме «Входящих», открываются из «Папок» — у них сверху «Назад».
-    const back = !wide && route.id !== 'inbox' ? () => (history.length ? nav.back() : goTop({ name: 'folders' })) : undefined;
-    body = <Folder key={route.id} id={route.id} synced={synced} accounts={accounts} mail={mail} mailRev={mailRev} onConnect={connect} onBack={back} onOpen={open} toast={setToast} />;
+    const back = !wide && id !== 'inbox' ? () => (history.length ? nav.back() : goTop({ name: 'folders' })) : undefined;
+    body = (
+      <Folder
+        key={id}
+        id={id}
+        apart={apart}
+        newsUnread={unread.newsletters ?? 0}
+        synced={synced}
+        accounts={accounts}
+        mail={mail}
+        mailRev={mailRev}
+        onConnect={connect}
+        onBack={back}
+        onOpen={open}
+        onFolder={(f) => nav.go({ name: 'folder', id: f })}
+        toast={setToast}
+      />
+    );
   }
 
   return (
@@ -317,11 +379,10 @@ export default function App() {
             <Icon name="pen" stroke={2} />
             <span>Написать</span>
           </button>
-          {MENU.map((m) => {
+          {menu(apart).map((m) => {
             const on = same(base, m.route);
-            // Непрочитанные — у «Входящих» и «Спама».
-            const role = m.route.name === 'folder' ? FOLDERS.find((f) => f.id === (m.route as { id: FolderId }).id)?.role : undefined;
-            const count = role === 'inbox' || role === 'junk' ? unread[role] ?? 0 : 0;
+            const key = m.route.name === 'folder' ? COUNTED[m.route.id] : undefined;
+            const count = key ? unread[key] ?? 0 : 0;
             return (
               <button key={m.label} type="button" className={`navitem${on ? ' on' : ''}`} aria-current={on ? 'page' : undefined} onClick={() => goTop(m.route)}>
                 <Icon name={m.icon} />

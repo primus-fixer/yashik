@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, message, type Filter, type MailStatus, type MessageRow, type Plans, type ServerFound } from '../api';
-import { FOLDERS, folder, type FolderId } from '../folders';
+import { folder, roleLabel, type FolderId } from '../folders';
 import { Header, Icon } from '../ui';
 import { whenText } from './When';
 
@@ -25,8 +25,8 @@ const count = (n: number, one: string, few: string, many: string) => {
   return `${n} ${d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many}`;
 };
 
-/** Название папки письма: общие — по-русски, свои — как на сервере. */
-const placeLabel = (r: MessageRow) => FOLDERS.find((x) => x.role === r.role)?.label ?? r.place;
+/** Название папки письма: общие — по-русски (рассылки, если они отдельно, — «Рассылки»), свои — как на сервере. */
+const placeLabel = (r: MessageRow, apart: boolean) => (apart && r.role === 'inbox' && r.list ? 'Рассылки' : (roleLabel(r.role) ?? r.place));
 
 /** Срок для фильтра «за неделю, месяц, год». */
 type Period = 'all' | 'week' | 'month' | 'year';
@@ -40,16 +40,29 @@ const PERIODS: [Period, string, number][] = [
 type Filters = { everywhere: boolean; unread: boolean; flagged: boolean; attachments: boolean; period: Period };
 const NO_FILTERS: Filters = { everywhere: false, unread: false, flagged: false, attachments: false, period: 'all' };
 
-/** Фильтры для команды: срок — от сейчас. */
-const toFilter = (f: Filters): Filter => {
+/** Фильтры для команды: срок — от сейчас; рассылки — только они, без них или все (поиск «везде» — все). */
+const toFilter = (f: Filters, lists: boolean | null): Filter => {
   const days = PERIODS.find(([p]) => p === f.period)?.[2] ?? 0;
-  return { everywhere: f.everywhere, unread: f.unread, flagged: f.flagged, attachments: f.attachments, since: days ? Math.floor(Date.now() / 1000) - days * 86400 : null };
+  return {
+    everywhere: f.everywhere,
+    unread: f.unread,
+    flagged: f.flagged,
+    attachments: f.attachments,
+    since: days ? Math.floor(Date.now() / 1000) - days * 86400 : null,
+    lists: f.everywhere ? null : lists,
+  };
 };
 
 type Props = {
   id: FolderId;
   /** Своя папка ящика вместо общей: номер ящика, имя на сервере, название. */
   box?: { account: string; name: string; title: string };
+  /** Рассылки отдельно: во «Входящих» — только личные письма, сверху — строка «Рассылки». */
+  apart: boolean;
+  /** Сколько непрочитанных рассылок — для строки «Рассылки» во «Входящих». */
+  newsUnread?: number;
+  /** Открыть другую общую папку (из строки «Рассылки»). */
+  onFolder?: (id: FolderId) => void;
   /** Пришли записи с другого устройства. */
   synced: number;
   /** Сколько ящиков подключено. */
@@ -66,7 +79,7 @@ type Props = {
 };
 
 /** Строка списка: кто, тема, начало текста; когда, «важное», вложения. В поиске «везде» — ещё и папка. */
-function Row({ r, onOpen, showPlace, plan }: { r: MessageRow; onOpen: () => void; showPlace: boolean; plan?: string }) {
+function Row({ r, onOpen, showPlace, plan, apart }: { r: MessageRow; onOpen: () => void; showPlace: boolean; plan?: string; apart: boolean }) {
   return (
     <button type="button" className={`mail-row${r.flags.seen ? '' : ' unread'}`} onClick={onOpen}>
       <span className="mail-dot" aria-label={r.flags.seen ? undefined : 'не прочитано'} />
@@ -78,7 +91,7 @@ function Row({ r, onOpen, showPlace, plan }: { r: MessageRow; onOpen: () => void
               {r.count}
             </span>
           )}
-          {showPlace && <span className="mail-place">{placeLabel(r)}</span>}
+          {showPlace && <span className="mail-place">{placeLabel(r, apart)}</span>}
         </span>
         <span className="sub">{r.subject || '(без темы)'}</span>
         {r.snippet && <span className="sub mail-snippet">{r.snippet}</span>}
@@ -100,7 +113,7 @@ function Row({ r, onOpen, showPlace, plan }: { r: MessageRow; onOpen: () => void
 }
 
 /** Папка: заголовок, под ним поиск по почте с фильтрами, ниже письма всех ящиков, новые сверху. */
-export default function Folder({ id, box, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast }: Props) {
+export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast }: Props) {
   const f = box ? { ...folder('inbox'), role: '', label: box.title, icon: box.title === 'Отложенные' ? 'clock' : 'folder', nothing: 'В этой папке писем нет.' } : folder(id);
   const [plans, setPlans] = useState<Plans | null>(null);
   const [query, setQuery] = useState('');
@@ -138,7 +151,23 @@ export default function Folder({ id, box, synced, accounts, mail, mailRev, onCon
     const l = plans.laters.find((x) => x.message_id === r.message_id);
     return l ? `отправится ${whenText(l.at)}` : undefined;
   };
-  const filter = toFilter(filters);
+  // Рассылки: в их папке — только они; во «Входящих», пока они отдельно, — без них (а поиск находит и их).
+  const lists = box ? null : f.lists ? true : id === 'inbox' && apart && !q ? false : null;
+  const filter = toFilter(filters, lists);
+  // Строка «Рассылки» во «Входящих»: какие рассылки пришли (непрочитанные).
+  const [news, setNews] = useState<string[]>([]);
+  const bundle = !box && id === 'inbox' && apart && newsUnread > 0;
+  useEffect(() => {
+    if (!bundle) return setNews([]);
+    let live = true;
+    api.messages({ kind: 'role', role: 'inbox' }, '', null, { unread: true, lists: true }).then(
+      (p) => live && setNews([...new Set(p.rows.map((r) => r.list ?? r.who))]),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [bundle, synced, mailRev, newsUnread]);
   const filtered = filters.everywhere || filters.unread || filters.flagged || filters.attachments || filters.period !== 'all';
   useEffect(() => {
     if (!accounts) {
@@ -161,7 +190,7 @@ export default function Folder({ id, box, synced, accounts, mail, mailRev, onCon
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, q, filters, accounts, synced, mailRev]);
+  }, [id, q, filters, accounts, synced, mailRev, apart]);
 
   const loadMore = () => {
     const last = rows?.[rows.length - 1];
@@ -192,9 +221,26 @@ export default function Folder({ id, box, synced, accounts, mail, mailRev, onCon
   const progress = mail?.running ? mail.progress : null;
   // Без связи письма и действия ждут в очереди — показать, сколько.
   const w = mail?.waiting;
-  const waiting = w && (w.letters || w.actions) ? `ждут связи: ${[w.letters && count(w.letters, 'письмо', 'письма', 'писем'), w.actions && count(w.actions, 'действие', 'действия', 'действий')].filter(Boolean).join(' и ')}` : '';
+  const waiting =
+    w && (w.letters || w.actions)
+      ? `ждут связи: ${[w.letters && count(w.letters, 'письмо', 'письма', 'писем'), w.actions && count(w.actions, 'действие', 'действия', 'действий')].filter(Boolean).join(' и ')}`
+      : '';
   const checked = mail?.last ? `Проверено в ${new Date(mail.last * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}` : '';
   const role = (r: MessageRow) => (filters.everywhere || box ? r.role : f.role);
+  // Строка «Рассылки» — первой в списке «Входящих», пока не ищут и не фильтруют.
+  const bundleRow =
+    bundle && !searching && !filtered && onFolder ? (
+      <button type="button" className="mail-row unread bundle" onClick={() => onFolder('newsletters')}>
+        <Icon name="news" />
+        <span className="lines">
+          <span className="title">Рассылки</span>
+          <span className="sub mail-snippet">{news.slice(0, 4).join(', ') + (news.length > 4 ? ' и другие' : '')}</span>
+        </span>
+        <span className="mail-meta">
+          <span className="navcount num">{count(newsUnread, 'новое', 'новых', 'новых')}</span>
+        </span>
+      </button>
+    ) : null;
   return (
     <div className="stack" data-synced={synced}>
       {onBack ? <Header title={f.label} onBack={onBack} /> : <h1 className="screen-title">{f.label}</h1>}
@@ -288,10 +334,15 @@ export default function Folder({ id, box, synced, accounts, mail, mailRev, onCon
 
       {rows && rows.length > 0 ? (
         <>
-          {switched && <p className="small muted">По «{q}» ничего нет — показаны письма по «{switched}»: похоже, запрос набран в другой раскладке.</p>}
+          {switched && (
+            <p className="small muted">
+              По «{q}» ничего нет — показаны письма по «{switched}»: похоже, запрос набран в другой раскладке.
+            </p>
+          )}
           <div className="mail-list">
+            {bundleRow}
             {rows.map((r) => (
-              <Row key={r.id} r={r} showPlace={filters.everywhere} plan={planOf(r)} onOpen={() => onOpen(r, role(r))} />
+              <Row key={r.id} r={r} showPlace={filters.everywhere || (id === 'inbox' && apart && searching && !!r.list)} plan={planOf(r)} apart={apart} onOpen={() => onOpen(r, role(r))} />
             ))}
           </div>
           {more && (
@@ -303,31 +354,34 @@ export default function Folder({ id, box, synced, accounts, mail, mailRev, onCon
           )}
         </>
       ) : (
-        <div className="empty">
-          <div className="empty-icon">
-            <Icon name={searching || filtered ? 'search' : f.icon} size={32} />
+        <>
+          {bundleRow && <div className="mail-list">{bundleRow}</div>}
+          <div className="empty">
+            <div className="empty-icon">
+              <Icon name={searching || filtered ? 'search' : f.icon} size={32} />
+            </div>
+            <p className="muted">
+              {searching
+                ? `${accounts ? 'На устройстве ничего не нашлось.' : 'Искать пока негде — подключите ящик.'} Поиск понимает словоформы, транслит и другую раскладку: «отчёт» найдёт «отчёты» и «otchet», «ghbdtn» — «привет».`
+                : filtered
+                  ? 'С такими фильтрами писем нет.'
+                  : !accounts
+                    ? f.empty
+                    : mail?.running
+                      ? 'Загружаю письма…'
+                      : rows === null
+                        ? ''
+                        : mail?.last
+                          ? f.nothing
+                          : `${connected(accounts)} — письма появятся после первой проверки почты.`}
+            </p>
+            {!accounts && (
+              <button type="button" className="btn primary" onClick={onConnect}>
+                Подключить ящик
+              </button>
+            )}
           </div>
-          <p className="muted">
-            {searching
-              ? `${accounts ? 'На устройстве ничего не нашлось.' : 'Искать пока негде — подключите ящик.'} Поиск понимает словоформы, транслит и другую раскладку: «отчёт» найдёт «отчёты» и «otchet», «ghbdtn» — «привет».`
-              : filtered
-                ? 'С такими фильтрами писем нет.'
-                : !accounts
-                  ? f.empty
-                  : mail?.running
-                    ? 'Загружаю письма…'
-                    : rows === null
-                      ? ''
-                      : mail?.last
-                        ? f.nothing
-                        : `${connected(accounts)} — письма появятся после первой проверки почты.`}
-          </p>
-          {!accounts && (
-            <button type="button" className="btn primary" onClick={onConnect}>
-              Подключить ящик
-            </button>
-          )}
-        </div>
+        </>
       )}
 
       {searching && accounts > 0 && (
@@ -349,7 +403,7 @@ export default function Folder({ id, box, synced, accounts, mail, mailRev, onCon
               {server.rows.length > 0 && (
                 <div className="mail-list">
                   {server.rows.map((r) => (
-                    <Row key={r.id} r={r} showPlace onOpen={() => onOpen(r, r.role)} />
+                    <Row key={r.id} r={r} showPlace apart={apart} onOpen={() => onOpen(r, r.role)} />
                   ))}
                 </div>
               )}

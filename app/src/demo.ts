@@ -55,6 +55,10 @@ let accounts: AccountView[] = [];
 // Сколько писем хранить целиком (настройка устройства).
 let keep: Keep = 'month';
 
+// Рассылки отдельно от личных писем (настройка устройства) и от каких уже отписались.
+let listsApart = true;
+const unsubscribed: Record<string, number> = {};
+
 // Коннектор для Claude (в демо — как на компьютере, с примером обращений).
 let claudeOn = false;
 let claudeWrite = false;
@@ -80,20 +84,23 @@ let background = { notify: true, tray: true as boolean | null, autostart: false 
 let snoozes: Snooze[] = [];
 let laters: Later[] = [];
 
-// Письма-образцы для экранов: появляются, когда подключён хотя бы один ящик.
-const SAMPLE: [string, string, string, number, boolean, boolean, string, number][] = [
-  ['inbox', 'Андрей Щукин', 'Re: Отчёт за ноябрь', 0.1, false, true, 'Добрый день! Во вложении — отчёт за ноябрь. Итоги — в таблице.', 3],
-  ['inbox', 'Юлия Петрова', 'Встреча в пятницу переносится', 3, false, false, 'Коллеги, встреча переносится на 15:00, ссылка та же.', 1],
-  ['inbox', 'Яндекс 360', 'Безопасность аккаунта: новый вход', 26, true, false, 'В ваш аккаунт выполнен вход с нового устройства.', 1],
-  ['inbox', 'Ozon', 'Ваш заказ доставлен', 50, true, false, '', 1],
-  ['inbox', 'Сергей', 'Re: Фотографии с дачи', 120, true, true, 'Отправляю остальные фотографии, смотри во вложении.', 2],
-  ['sent', 'Андрей Щукин', 'Re: Отчёт за октябрь', 30, true, false, 'Спасибо, всё получил.', 1],
-  ['drafts', 'Юлия Петрова', 'Список на субботу', 5, true, false, '', 1],
-  ['junk', 'Lottery Winner', 'Вы выиграли миллион!', 70, false, false, '', 1],
+// Письма-образцы для экранов: появляются, когда подключён хотя бы один ящик. Последнее — имя рассылки.
+const SAMPLE: [string, string, string, number, boolean, boolean, string, number, string | null][] = [
+  ['inbox', 'Андрей Щукин', 'Re: Отчёт за ноябрь', 0.1, false, true, 'Добрый день! Во вложении — отчёт за ноябрь. Итоги — в таблице.', 3, null],
+  ['inbox', 'Ozon', 'Скидки недели: до −70% на технику', 1, false, false, 'Только до воскресенья — смартфоны, ноутбуки и наушники.', 1, 'Ozon'],
+  ['inbox', 'Юлия Петрова', 'Встреча в пятницу переносится', 3, false, false, 'Коллеги, встреча переносится на 15:00, ссылка та же.', 1, null],
+  ['inbox', 'Хабр', 'Лучшее за неделю', 20, false, false, 'Как устроена почта изнутри, Rust для начинающих и ещё 8 статей.', 1, 'Хабр Дайджест'],
+  ['inbox', 'Яндекс 360', 'Безопасность аккаунта: новый вход', 26, true, false, 'В ваш аккаунт выполнен вход с нового устройства.', 1, null],
+  ['inbox', 'Ozon', 'Ваш заказ доставлен', 50, true, false, '', 1, null],
+  ['inbox', 'Lamoda', 'Новая коллекция уже на сайте', 74, true, false, 'Тёплые куртки и ботинки — подборка для вас.', 1, 'Lamoda'],
+  ['inbox', 'Сергей', 'Re: Фотографии с дачи', 120, true, true, 'Отправляю остальные фотографии, смотри во вложении.', 2, null],
+  ['sent', 'Андрей Щукин', 'Re: Отчёт за октябрь', 30, true, false, 'Спасибо, всё получил.', 1, null],
+  ['drafts', 'Юлия Петрова', 'Список на субботу', 5, true, false, '', 1, null],
+  ['junk', 'Lottery Winner', 'Вы выиграли миллион!', 70, false, false, '', 1, null],
 ];
 const sample = (): MessageRow[] =>
   accounts.length
-    ? SAMPLE.map(([role, who, subject, hours, seen, attachments, snippet, count], i) => ({
+    ? SAMPLE.map(([role, who, subject, hours, seen, attachments, snippet, count, list], i) => ({
         id: i + 1,
         account: accounts[0].id,
         folder: role,
@@ -108,6 +115,7 @@ const sample = (): MessageRow[] =>
         role,
         place: role,
         message_id: `demo-${i + 1}@example.com`,
+        list,
       }))
       // Отложенное пропадает из своей папки и лежит в «Отложенных».
       .filter((r) => !snoozes.some((z) => z.message_id === r.message_id))
@@ -246,25 +254,34 @@ export const demo: Api = {
         (!f.unread || !r.flags.seen) &&
         (!f.flagged || r.flags.flagged) &&
         (!f.attachments || r.attachments) &&
-        (!f.since || r.date >= f.since),
+        (!f.since || r.date >= f.since) &&
+        (f.lists == null || (r.list !== null) === f.lists),
     );
     return { rows, switched: null };
   },
   // На «сервере» демо — одно старое письмо, которого целиком на устройстве нет.
   messagesServer: async (_place, query) => {
     if (!accounts.length || !/отч|счёт|счет|report/i.test(query)) return { rows: [], failed: [] };
-    const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox', message_id: 'demo-900@example.com' };
+    const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox', message_id: 'demo-900@example.com', list: null };
     return { rows: [old], failed: [] };
   },
   unread: async () => {
-    const out: Record<string, number> = {};
-    for (const r of sample()) if (!r.flags.seen) out[r.folder] = (out[r.folder] ?? 0) + 1;
+    const out: Record<string, number> = listsApart ? { newsletters: 0 } : {};
+    for (const r of sample()) {
+      if (r.flags.seen) continue;
+      const key = listsApart && r.folder === 'inbox' && r.list ? 'newsletters' : r.folder;
+      out[key] = (out[key] ?? 0) + 1;
+    }
     return out;
   },
   mailStatus: async () => ({ running: false, progress: null, last: now(), new: 0, errors: [], waiting: { letters: 0, actions: 0 }, refused: [] }),
   storageGet: async () => ({ keep, letters: accounts.length ? 1_240 : 0, bodies: accounts.length ? 312 : 0, body_bytes: accounts.length ? 48_300_000 : 0, db_bytes: accounts.length ? 61_000_000 : 4_000_000 }),
   storageSet: async (k) => {
     keep = k;
+  },
+  listsGet: async () => listsApart,
+  listsSet: async (apart) => {
+    listsApart = apart;
   },
   mailSyncNow: async () => undefined,
   onMail: quiet,
@@ -305,6 +322,7 @@ export const demo: Api = {
       html,
       images_blocked: id === 1 && !images,
       attachments: r.attachments ? [{ index: 0, name: 'отчёт.pdf', mime: 'application/pdf', size: 184_320 }] : [],
+      list: 'list' in r && r.list ? { name: r.list, way: r.list.startsWith('Хабр') ? 'mail' : 'one_click', to: r.list.startsWith('Хабр') ? 'unsubscribe@habr.example' : null, unsubscribed: unsubscribed[r.list] ?? null } : null,
     };
     return letter;
   },
@@ -361,6 +379,12 @@ export const demo: Api = {
         ]
       : [],
   letterLink: async () => undefined,
+  letterUnsubscribe: async (id) => {
+    const r = sample().find((x) => x.id === id);
+    if (!r?.list) throw 'Это письмо — не из рассылки';
+    unsubscribed[r.list] = now();
+    return r.list.startsWith('Хабр') ? { kind: 'sent', to: 'unsubscribe@habr.example', queued: false } : { kind: 'done' };
+  },
   attachmentSave: async () => 'Загрузки/отчёт.pdf',
   letterDelete: async () => undefined,
   letterFlag: async (_id, flag, on) => ({ seen: true, flagged: flag === 'flagged' ? on : false, answered: false }),

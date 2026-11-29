@@ -9,6 +9,7 @@ use yashik_core::account::{self, Account};
 use yashik_core::compose::{self, Draft};
 use yashik_core::imap::Role;
 use yashik_core::letter::{self, Letter};
+use yashik_core::lists::{self, Unsubscribe};
 use yashik_core::maildb::{self, Flags, Stored};
 use yashik_core::queue::{self, After, Spot};
 use yashik_core::remote;
@@ -50,8 +51,55 @@ pub struct LetterView {
     /// Назначение папки: inbox, sent, drafts…
     role: String,
     flags: Flags,
+    /// Письмо рассылки: её имя и как от неё отписаться.
+    list: Option<ListView>,
     #[serde(flatten)]
     letter: Letter,
+}
+
+/// Рассылка письма для экрана.
+#[derive(Serialize)]
+pub struct ListView {
+    name: String,
+    /// Как отписаться: one_click — одним запросом, mail — письмом, web — на странице; `None` — рассылка не сообщила.
+    way: Option<&'static str>,
+    /// Куда уйдёт письмо с отпиской (для `mail`).
+    to: Option<String>,
+    /// Когда отписались — на этом или другом устройстве.
+    unsubscribed: Option<i64>,
+}
+
+/// Запись «отписались от рассылки» — на все устройства.
+const UNSUBSCRIBED: &str = "unsubscribed";
+
+#[derive(Serialize, serde::Deserialize)]
+struct Unsubscribed {
+    account: String,
+    list: String,
+    at: i64,
+}
+
+fn unsub_id(account: &str, list: &str) -> String {
+    format!("{account}/{list}")
+}
+
+fn list_view(state: &AppState, s: &Stored) -> Res<Option<ListView>> {
+    let Some(name) = s.list.clone() else { return Ok(None) };
+    let way = s.unsubscribe.as_deref().and_then(|u| lists::way(u, s.one_click));
+    let unsubscribed = state.store()?.get::<Unsubscribed>(UNSUBSCRIBED, &unsub_id(&s.account, &name)).map_err(err)?.map(|u| u.at);
+    Ok(Some(ListView {
+        name,
+        way: way.as_ref().map(|w| match w {
+            Unsubscribe::OneClick(_) => "one_click",
+            Unsubscribe::Mail { .. } => "mail",
+            Unsubscribe::Web(_) => "web",
+        }),
+        to: match way {
+            Some(Unsubscribe::Mail { to, .. }) => Some(to),
+            _ => None,
+        },
+        unsubscribed,
+    }))
 }
 
 /// Открыть письмо. Непрочитанное помечается прочитанным — на устройстве сразу, на сервере очередью.
@@ -63,7 +111,8 @@ pub async fn letter_open(state: State<'_, AppState>, mail: State<'_, Mail>, id: 
         flags = queue::flag(state.store()?.conn(), &stored, "\\Seen", true).map_err(err)?;
         mail.jobs();
     }
-    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), flags, letter: letter::parse(&raw, images) })
+    let list = list_view(&state, &stored)?;
+    Ok(LetterView { id, account: account.email.clone(), role: maildb::role_code(stored.role).to_string(), flags, list, letter: letter::parse(&raw, images) })
 }
 
 /// Письмо цепочки для экрана: кто, когда, начало текста; целиком его открывает `letter_open`.
@@ -261,9 +310,13 @@ pub struct Sent {
 /// её сам), у исходного письма — «отвечено», заменённый черновик стирается.
 #[tauri::command]
 pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, draft: Draft) -> Res<Sent> {
-    let (account, files) = prepare(&state, &draft).await?;
-    cancel_replaced_plan(&state, &draft)?;
-    let (built, copy) = compose::build_both(&account, &draft, &files, now())?;
+    send_draft(&state, &mail, &draft).await
+}
+
+async fn send_draft(state: &AppState, mail: &Mail, draft: &Draft) -> Res<Sent> {
+    let (account, files) = prepare(state, draft).await?;
+    cancel_replaced_plan(state, draft)?;
+    let (built, copy) = compose::build_both(&account, draft, &files, now())?;
     let after = {
         let st = state.store()?;
         After {
@@ -272,7 +325,7 @@ pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, dra
             ..Default::default()
         }
     };
-    let after = After { answered: spot(&state, draft.answers)?, replaces: spot(&state, draft.replaces)?, ..after };
+    let after = After { answered: spot(state, draft.answers)?, replaces: spot(state, draft.replaces)?, ..after };
     let queued = match compose::send(&account, &built).await {
         Ok(()) => {
             queue::after_send(state.store()?.conn(), &draft.account, &built.message_id, &copy, &after).map_err(err)?;
@@ -286,6 +339,56 @@ pub async fn compose_send(state: State<'_, AppState>, mail: State<'_, Mail>, dra
     };
     mail.jobs();
     Ok(Sent { queued })
+}
+
+/// Итог отписки: done — рассылка приняла запрос; sent — ушло письмо с отпиской (`queued` — уйдёт, когда
+/// появится связь); web — открыта страница рассылки, отписка — там.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UnsubscribeResult {
+    Done,
+    Sent { to: String, queued: bool },
+    Web,
+}
+
+/// Отписаться от рассылки письма: одним запросом, если рассылка это умеет; не вышло — письмом (от ящика,
+/// куда она приходит); и только если иначе нельзя — на её странице.
+#[tauri::command]
+pub async fn letter_unsubscribe(app: AppHandle, state: State<'_, AppState>, mail: State<'_, Mail>, id: i64) -> Res<UnsubscribeResult> {
+    let (stored, _, _) = locate(&state, id)?;
+    let name = stored.list.clone().ok_or("Это письмо — не из рассылки")?;
+    let ways = stored.unsubscribe.as_deref().map(|u| lists::ways(u, stored.one_click)).unwrap_or_default();
+    if ways.is_empty() {
+        return Err("Рассылка не сообщила, как от неё отписаться: поищите ссылку «Отписаться» в конце письма".into());
+    }
+    let mut failed = None;
+    let mut result = None;
+    for way in ways {
+        match way {
+            Unsubscribe::OneClick(url) => match tauri::async_runtime::spawn_blocking(move || lists::one_click(&url)).await.map_err(err)? {
+                Ok(()) => result = Some(UnsubscribeResult::Done),
+                Err(e) => failed = Some(e),
+            },
+            Unsubscribe::Mail { to, subject, body } => {
+                let draft = Draft { account: stored.account.clone(), to: to.clone(), subject, body, ..Default::default() };
+                match send_draft(&state, &mail, &draft).await {
+                    Ok(sent) => result = Some(UnsubscribeResult::Sent { to, queued: sent.queued }),
+                    Err(e) => failed = Some(e),
+                }
+            }
+            Unsubscribe::Web(url) => {
+                letter_link(app.clone(), url)?;
+                return Ok(UnsubscribeResult::Web);
+            }
+        }
+        if result.is_some() {
+            break;
+        }
+    }
+    let Some(result) = result else { return Err(failed.unwrap_or_else(|| "Не получилось отписаться".into())) };
+    let rec = Unsubscribed { account: stored.account.clone(), list: name.clone(), at: now() };
+    state.store()?.put(UNSUBSCRIBED, &unsub_id(&stored.account, &name), &rec).map_err(err)?;
+    Ok(result)
 }
 
 /// Отложить письмо до `until` (секунды Unix): вернётся в свою папку непрочитанным — на любом устройстве.

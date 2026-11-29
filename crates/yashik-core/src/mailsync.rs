@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 const BATCH: usize = 200;
 
 /// Какие поля заголовка нужны для списка и цепочек.
-const FIELDS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES)])";
+const FIELDS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST PRECEDENCE)])";
 
 /// Как идёт загрузка — для экрана.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -336,6 +336,10 @@ fn header_of(f: &Fetch) -> Option<Parsed> {
         h.message_id = m.message_id().map(str::to_string);
         h.in_reply_to = ids(m.in_reply_to()).into_iter().next();
         h.references = ids(m.references());
+        let list = crate::lists::of(&m, &h.from_addr);
+        h.list = list.name;
+        h.unsubscribe = list.unsubscribe;
+        h.one_click = list.one_click;
         sent = m.date().map(|d| d.to_timestamp());
     }
     h.date = f.internal_date().map(|d| d.timestamp()).or(sent).unwrap_or(0);
@@ -416,6 +420,19 @@ Content-Transfer-Encoding: base64\r\n\
 JVBERi0xLjQK\r\n\
 --b1--\r\n";
 
+    const NEWSLETTER: &[u8] = b"From: Ozon <news@news.example>\r\n\
+To: me@example.com\r\n\
+Subject: =?UTF-8?B?0KHQutC40LTQutC4INC90LXQtNC10LvQuA==?=\r\n\
+Date: Thu, 19 Nov 2026 09:00:00 +0300\r\n\
+Message-ID: <sale-42@news.example>\r\n\
+List-Id: Ozon news <news.example>\r\n\
+List-Unsubscribe: <mailto:unsub@news.example?subject=unsubscribe>, <https://news.example/u?id=42>\r\n\
+List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+Precedence: bulk\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Sale!\r\n";
+
     #[test]
     fn sync_with_a_real_server() {
         let Some(p) = pymap() else { return };
@@ -466,6 +483,28 @@ JVBERi0xLjQK\r\n\
             let sent = maildb::list(store.lock().unwrap().conn(), &Place::Role(Role::Sent), "", None, 50).unwrap().rows;
             assert_eq!(sent.len(), 2);
             assert_eq!(sent[0].who, "colleague@example.com");
+
+            // Рассылка: List-Id, List-Unsubscribe и отписка одним запросом. (Заголовок в несколько строк pymap
+            // отдаёт обрезанным до первой — такой разбор проверяет `lists::tests`.)
+            session.append("INBOX", None, None, NEWSLETTER).await.unwrap();
+            let third = sync_session(&mut session, &store, &account, &all, &progress).await.unwrap();
+            assert_eq!(third.new, 1);
+            let st = store.lock().unwrap();
+            let lists = |only: Option<bool>| {
+                let f = maildb::Filter { lists: only, ..Default::default() };
+                maildb::list_filtered(st.conn(), &Place::Role(Role::Inbox), "", &f, None, 50).unwrap().rows
+            };
+            let news = lists(Some(true));
+            assert_eq!(news.iter().map(|r| (r.subject.as_str(), r.list.as_deref())).collect::<Vec<_>>(), [("Скидки недели", Some("Ozon news"))]);
+            assert!(lists(Some(false)).iter().all(|r| r.list.is_none() && r.subject != "Скидки недели"));
+            assert_eq!(lists(None).len(), lists(Some(false)).len() + 1);
+            let stored = maildb::stored(st.conn(), news[0].id).unwrap().unwrap();
+            assert_eq!(stored.unsubscribe.as_deref(), Some("<mailto:unsub@news.example?subject=unsubscribe>, <https://news.example/u?id=42>"));
+            assert!(stored.one_click);
+            let unread = |apart: bool| maildb::unread(st.conn(), apart).unwrap().into_iter().collect::<std::collections::HashMap<String, u32>>();
+            assert_eq!(unread(true).get("newsletters"), Some(&1));
+            assert_eq!(unread(true)["inbox"] + 1, unread(false)["inbox"]);
+            assert_eq!(unread(false).get("newsletters"), None);
             let _ = id;
         });
         drop(store);

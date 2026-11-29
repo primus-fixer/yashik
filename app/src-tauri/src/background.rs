@@ -52,6 +52,8 @@ pub fn keep_running(app: &AppHandle) -> bool {
 pub fn after_sync(app: &AppHandle) {
     let state = app.state::<AppState>();
     let now = yashik_core::mailsync::now();
+    // Рассылки отдельно — о них не уведомлять и в непрочитанных не считать.
+    let apart = crate::mail::lists_apart(&state);
     let (fresh, total, unread) = {
         let Ok(st) = state.store() else { return };
         let last: Option<i64> = st.meta(NOTIFIED).ok().flatten().and_then(|v| v.parse().ok());
@@ -60,11 +62,11 @@ pub fn after_sync(app: &AppHandle) {
             let _ = st.set_meta(NOTIFIED, &now.to_string());
             return;
         };
-        let (fresh, total) = maildb::fresh_inbox(st.conn(), last, 3).unwrap_or_default();
+        let (fresh, total) = maildb::fresh_inbox(st.conn(), last, 3, !apart).unwrap_or_default();
         if let Some(newest) = fresh.first() {
             let _ = st.set_meta(NOTIFIED, &newest.date.max(last).to_string());
         }
-        let unread = maildb::unread(st.conn()).unwrap_or_default().into_iter().find(|(r, _)| r == "inbox").map_or(0, |(_, n)| n);
+        let unread = maildb::unread(st.conn(), apart).unwrap_or_default().into_iter().find(|(r, _)| r == "inbox").map_or(0, |(_, n)| n);
         (fresh, total, unread)
     };
     tooltip(app, unread);

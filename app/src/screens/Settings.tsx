@@ -8,6 +8,7 @@ import CloudSection from './Cloud';
 import SecuritySection, { type Security } from './Security';
 import StorageSection from './Storage';
 import BackgroundSection from './Background';
+import ListsSection from './Lists';
 import ArchiveSection from './Archive';
 import ClaudeSection from './Claude';
 import WifiSection from './Wifi';
@@ -26,6 +27,9 @@ type Props = {
   synced: number;
   /** Ящики подключили или отключили. */
   onAccounts: () => void;
+  /** Рассылки отдельно от личных писем. */
+  apart: boolean;
+  onApart: (apart: boolean) => void;
 };
 
 const METHOD: Record<string, string> = {
@@ -36,7 +40,7 @@ const METHOD: Record<string, string> = {
 };
 
 /** Настройки — один экран из разделов под катом. */
-export default function Settings({ scheme, setScheme, mode, setMode, nav, security, onSynced, synced, onAccounts }: Props) {
+export default function Settings({ scheme, setScheme, mode, setMode, nav, security, onSynced, synced, onAccounts, apart, onApart }: Props) {
   const [about, setAbout] = useState<About | null>(null);
   const dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
 
@@ -52,6 +56,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
       <AccountsSection onChange={onAccounts} toast={nav.toast} synced={synced} />
 
       <BackgroundSection toast={nav.toast} />
+
+      <ListsSection apart={apart} onChange={onApart} />
 
       <StorageSection toast={nav.toast} synced={synced} />
 
