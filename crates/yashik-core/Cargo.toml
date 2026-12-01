@@ -45,6 +45,9 @@ sha2 = "0.10"
 pgp = { version = "0.21", default-features = false }
 rand = "0.8"
 smallvec = "1"
+# Правописание: словари Hunspell (русский и английский, в `dict/` сжатые gzip) — проверка и варианты исправления.
+spellbook = "0.4"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [dev-dependencies]
 # Проверка TLS: свой сертификат для сервера в тесте.

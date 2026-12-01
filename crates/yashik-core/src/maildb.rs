@@ -73,6 +73,8 @@ pub fn migrate(db: &Connection) -> Result<()> {
     add_column_to(db, "mail_folder", "uidnext", "INTEGER")?;
     add_column_to(db, "mail_folder", "total", "INTEGER")?;
     add_column_to(db, "mail_folder", "scanned", "INTEGER")?;
+    // Папка скрыта из списков папок по желанию («Скрыть папку» в контекстном меню); письма загружаются как прежде.
+    add_column_to(db, "mail_folder", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS mail_message_by_thread ON mail_message (thread);
         CREATE TABLE IF NOT EXISTS mail_ref (
@@ -724,6 +726,8 @@ pub struct BoxFolder {
     pub role: String,
     pub total: u32,
     pub unread: u32,
+    /// Скрыта по желанию: в меню её нет, пока не попросят показать скрытые.
+    pub hidden: bool,
 }
 
 /// Условие «письмо в этом месте» для запросов: общая папка всех ящиков, папка ящика или номера писем.
@@ -774,7 +778,8 @@ pub fn unread_ids(db: &Connection, place: &Place, lists: Option<bool>, account: 
 /// Папки ящика, в которые можно перенести письмо: все, кроме «Черновиков».
 pub fn move_targets(db: &Connection, account: &str) -> Result<Vec<(String, String, String)>> {
     // «Помеченные» Gmail — не папка, а звёздочка: её ставит «Важное». «Вся почта» Gmail остаётся — перенос туда и есть архив.
-    let mut st = db.prepare("SELECT name, title, role FROM mail_folder WHERE account = ?1 AND selectable = 1 AND role NOT IN ('drafts', 'flagged') ORDER BY role = 'other', title COLLATE NOCASE")?;
+    // Скрытые по желанию папки в «В папку…» тоже не предлагаются.
+    let mut st = db.prepare("SELECT name, title, role FROM mail_folder WHERE account = ?1 AND selectable = 1 AND hidden = 0 AND role NOT IN ('drafts', 'flagged') ORDER BY role = 'other', title COLLATE NOCASE")?;
     let rows = st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     rows.collect()
 }
@@ -782,13 +787,20 @@ pub fn move_targets(db: &Connection, account: &str) -> Result<Vec<(String, Strin
 /// Свои папки ящиков — всё, кроме общих («Входящие», «Отправленные», «Черновики», «Спам», «Корзина»).
 pub fn box_folders(db: &Connection) -> Result<Vec<BoxFolder>> {
     let mut st = db.prepare(
-        "SELECT f.account, f.name, f.title, f.role, COUNT(m.id), COALESCE(SUM(m.seen = 0), 0)
+        "SELECT f.account, f.name, f.title, f.role, COUNT(m.id), COALESCE(SUM(m.seen = 0), 0), f.hidden
          FROM mail_folder f LEFT JOIN mail_message m ON m.account = f.account AND m.folder = f.name AND m.hidden = 0
          WHERE f.selectable = 1 AND f.role NOT IN ('inbox', 'sent', 'drafts', 'junk', 'trash')
          GROUP BY f.account, f.name ORDER BY f.account, f.title COLLATE NOCASE",
     )?;
-    let rows = st.query_map([], |r| Ok(BoxFolder { account: r.get(0)?, name: r.get(1)?, title: r.get(2)?, role: r.get(3)?, total: r.get(4)?, unread: r.get(5)? }))?;
+    let rows = st.query_map([], |r| Ok(BoxFolder { account: r.get(0)?, name: r.get(1)?, title: r.get(2)?, role: r.get(3)?, total: r.get(4)?, unread: r.get(5)?, hidden: r.get(6)? }))?;
     rows.collect()
+}
+
+/// Скрыть свою папку ящика из списков папок или вернуть её. Настройка устройства: на сервере ничего не меняется,
+/// письма папки загружаются и ищутся как прежде. Папку удалили на сервере — отметка уходит вместе с ней.
+/// Возвращает, нашлась ли папка.
+pub fn hide_folder(db: &Connection, account: &str, name: &str, hidden: bool) -> Result<bool> {
+    Ok(db.execute("UPDATE mail_folder SET hidden = ?3 WHERE account = ?1 AND name = ?2", params![account, name, hidden])? > 0)
 }
 
 /// Новое письмо для уведомления.
@@ -921,6 +933,21 @@ pub fn folder_titled(db: &Connection, account: &str, title: &str) -> Result<Opti
 pub fn folder_with_role(db: &Connection, account: &str, role: Role) -> Result<Option<String>> {
     db.query_row("SELECT name FROM mail_folder WHERE account = ?1 AND role = ?2 AND selectable = 1 ORDER BY name LIMIT 1", params![account, role_code(role)], |r| r.get(0))
         .optional()
+}
+
+/// Отправленное письмо для подсказок слов: тема, начало текста и письмо целиком, если оно загружено.
+pub type SentText = (String, String, Option<Vec<u8>>);
+
+/// Отправленное человеком — для подсказок слов при наборе (зашифрованные — только тема). Последние `limit` писем,
+/// новые первыми.
+pub fn sent_texts(db: &Connection, limit: u32) -> Result<Vec<SentText>> {
+    let mut st = db.prepare(
+        "SELECT m.subject, CASE WHEN m.encrypted = 1 THEN '' ELSE m.snippet END, CASE WHEN m.encrypted = 1 THEN NULL ELSE b.raw END
+         FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder LEFT JOIN mail_body b ON b.id = m.id
+         WHERE f.role = 'sent' AND m.hidden = 0 ORDER BY m.date DESC LIMIT ?1",
+    )?;
+    let rows = st.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    rows.collect()
 }
 
 /// Письмо целиком, если уже загружено — это или его копия в другой папке (тот же Message-ID).
@@ -1408,6 +1435,43 @@ mod tests {
         save_messages(&mut db, "a", "Work", &[header(1, 1, "один", "x"), Header { flags: Flags { seen: true, ..Default::default() }, ..header(2, 2, "два", "y") }]).unwrap();
         let list = box_folders(&db).unwrap();
         assert_eq!(list.iter().map(|f| (f.title.as_str(), f.total, f.unread)).collect::<Vec<_>>(), [("Work", 2, 1), ("Отложенные", 0, 0)]);
+    }
+
+    #[test]
+    fn own_sent_texts() {
+        let mut db = db();
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Sent", Role::Sent)]).unwrap();
+        save_messages(&mut db, "a", "INBOX", &[header(1, 100, "чужое", "Иван")]).unwrap();
+        save_messages(&mut db, "a", "Sent", &[header(1, 200, "старое", "я"), header(2, 300, "новое", "я")]).unwrap();
+        let texts = sent_texts(&db, 10).unwrap();
+        assert_eq!(texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["новое", "старое"]);
+        assert!(texts.iter().all(|t| t.2.is_none()));
+        assert_eq!(sent_texts(&db, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hidden_folders_stay_hidden() {
+        let mut db = db();
+        let list = [folder("INBOX", Role::Inbox), folder("Outbox", Role::Other), folder("Drafts|template", Role::Other), folder("Work", Role::Other)];
+        save_folders(&mut db, "a", &list).unwrap();
+        save_messages(&mut db, "a", "Outbox", &[header(1, 5, "на потом", "я")]).unwrap();
+        assert!(hide_folder(&db, "a", "Outbox", true).unwrap());
+        assert!(hide_folder(&db, "a", "Drafts|template", true).unwrap());
+        assert!(!hide_folder(&db, "a", "Нет такой", true).unwrap());
+        // Отметка переживает новое чтение списка папок с сервера; письма скрытой папки остаются и ищутся.
+        save_folders(&mut db, "a", &list).unwrap();
+        let shown = |db: &Connection| box_folders(db).unwrap().into_iter().map(|f| (f.name, f.hidden)).collect::<Vec<_>>();
+        assert_eq!(shown(&db), [("Drafts|template".to_string(), true), ("Outbox".into(), true), ("Work".into(), false)]);
+        assert_eq!(box_folders(&db).unwrap().iter().find(|f| f.name == "Outbox").unwrap().total, 1);
+        assert_eq!(move_targets(&db, "a").unwrap().into_iter().map(|(name, ..)| name).collect::<Vec<_>>(), ["INBOX", "Work"]);
+        // Вернули — снова в списке и в «В папку…».
+        assert!(hide_folder(&db, "a", "Outbox", false).unwrap());
+        assert!(!box_folders(&db).unwrap().iter().find(|f| f.name == "Outbox").unwrap().hidden);
+        assert!(move_targets(&db, "a").unwrap().iter().any(|(name, ..)| name == "Outbox"));
+        // Папку удалили на сервере и создали заново — она уже не скрыта.
+        save_folders(&mut db, "a", &[folder("INBOX", Role::Inbox), folder("Work", Role::Other)]).unwrap();
+        save_folders(&mut db, "a", &list).unwrap();
+        assert!(!box_folders(&db).unwrap().iter().find(|f| f.name == "Drafts|template").unwrap().hidden);
     }
 
     #[test]

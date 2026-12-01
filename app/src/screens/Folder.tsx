@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { api, message, type Filter, type LetterAction, type MailStatus, type MessageRow, type Plans, type ServerFound } from '../api';
 import MovePicker from './MovePicker';
 import { useKeys } from '../keys';
 import { folder, roleLabel, type FolderId } from '../folders';
+import { openMenu, type MenuItem } from '../menu';
 import { Header, Icon } from '../ui';
 import { whenText } from './When';
 
@@ -79,6 +80,8 @@ type Props = {
   onBack?: () => void;
   /** Открыть письмо (черновик — продолжить). */
   onOpen: (row: MessageRow, role: string) => void;
+  /** Ответить, ответить всем, переслать — из контекстного меню письма. */
+  onCompose?: (mode: 'reply' | 'all' | 'forward', id: number) => void;
   /** Подсказка внизу; `undo` — номера действий для «Отменить». */
   toast: (text: string, undo?: number[]) => void;
   /** Письмо открыто рядом со списком — его строка подсвечена; клавиши действий без выбора работают и с ним. */
@@ -104,11 +107,13 @@ type RowProps = {
   selected?: boolean;
   selecting?: boolean;
   onSelect?: () => void;
+  /** Правая кнопка мыши — контекстное меню письма. */
+  onMenu?: (e: ReactMouseEvent) => void;
 };
 
-function Row({ r, onOpen, showPlace, plan, apart, open, selected, selecting, onSelect }: RowProps) {
+function Row({ r, onOpen, showPlace, plan, apart, open, selected, selecting, onSelect, onMenu }: RowProps) {
   // Долгое нажатие на телефоне — выбрать письмо (и начать выбор). Android на долгое нажатие присылает ещё и
-  // contextmenu: выбор — один раз, что бы ни пришло первым. Правая кнопка мыши — тоже выбор.
+  // contextmenu: выбор — один раз, что бы ни пришло первым. Правая кнопка мыши — контекстное меню письма.
   const timer = useRef<number | null>(null);
   const pressed = useRef(false);
   const touch = useRef(false);
@@ -144,10 +149,14 @@ function Row({ r, onOpen, showPlace, plan, apart, open, selected, selecting, onS
       onPointerLeave={stop}
       onPointerCancel={stop}
       onContextMenu={(e) => {
+        if (touch.current && onSelect) {
+          e.preventDefault();
+          return longPress();
+        }
+        if (onMenu) return onMenu(e);
         if (!onSelect) return;
         e.preventDefault();
-        if (touch.current) longPress();
-        else onSelect();
+        onSelect();
       }}
     >
       {onSelect ? (
@@ -198,7 +207,7 @@ function Row({ r, onOpen, showPlace, plan, apart, open, selected, selecting, onS
 }
 
 /** Папка: заголовок, под ним поиск по почте с фильтрами, ниже письма всех ящиков, новые сверху. */
-export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast, openId, changed, onActed, scope = null }: Props) {
+export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, onCompose, toast, openId, changed, onActed, scope = null }: Props) {
   const f = box ? { ...folder('inbox'), role: '', label: box.title, icon: box.title === 'Отложенные' ? 'clock' : 'folder', nothing: 'В этой папке писем нет.' } : folder(id);
   const [plans, setPlans] = useState<Plans | null>(null);
   const [query, setQuery] = useState('');
@@ -277,8 +286,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       setRows([]);
       return;
     }
-    // Пока идёт загрузка, первая страница перечитывается с каждой пачкой; если листали дальше — не сбиваем.
-    if (shown.current > PAGE) return;
+    // Другая папка, запрос, фильтры, ящик или действие со списком — первая страница заново.
     let live = true;
     api.messages(place, q, null, filter).then(
       (p) => {
@@ -293,20 +301,22 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, q, filters, accounts, synced, mailRev, apart, reload, scope]);
+  }, [id, q, filters, accounts, apart, reload, scope]);
 
   // Другой ящик в переключателе — список с начала.
   useEffect(() => {
     shown.current = 0;
   }, [scope]);
 
-  // Письмо рядом со списком прочитали, отметили или убрали: перечитать столько писем, сколько уже показано
-  // (страницами), — список не сворачивается к первой странице и не прыгает.
-  const lastChanged = useRef(changed);
+  // Пришли письма (проверка почты, сервер сообщил о новом, действия дошли до сервера), записи с другого
+  // устройства или письмо рядом со списком прочитали, отметили, убрали: перечитать столько писем, сколько уже
+  // показано (страницами), — новое видно сразу, а список не сворачивается к первой странице и не прыгает.
+  const changes = `${changed ?? 0}|${mailRev}|${synced}`;
+  const lastChanged = useRef(changes);
   useEffect(() => {
-    if (changed === lastChanged.current) return;
-    lastChanged.current = changed;
-    if (!accounts) return;
+    if (changes === lastChanged.current) return;
+    lastChanged.current = changes;
+    if (!accounts || rows === null) return;
     let live = true;
     (async () => {
       const want = Math.max(shown.current, PAGE);
@@ -328,7 +338,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [changed]);
+  }, [changes]);
 
   // Вернулись к списку (после ответа), а письмо открыто рядом, — его строка на виду.
   const placed = useRef(false);
@@ -481,6 +491,65 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
     refocus.current = null;
     el?.focus();
   }, [rows]);
+
+  // Контекстное меню письма (правая кнопка мыши): по выбранному письму — действия со всеми выбранными, по
+  // другому — с ним одним: ответить, отметить, перенести, удалить; и «Выбрать». Клавиши — подсказкой справа.
+  const replies = (r: MessageRow): MenuItem[] =>
+    onCompose
+      ? [
+          { label: 'Ответить', icon: 'reply', run: () => onCompose('reply', r.id) },
+          { label: 'Ответить всем', icon: 'replyall', run: () => onCompose('all', r.id) },
+          { label: 'Переслать', icon: 'forward', run: () => onCompose('forward', r.id) },
+        ]
+      : [];
+  const rowMenu = (r: MessageRow, e: ReactMouseEvent) => {
+    const rr = role(r);
+    const many = selected.length > 1 && selected.includes(r.id);
+    const ids = many ? selected : [r.id];
+    const all = (rows ?? []).filter((x) => ids.includes(x.id));
+    const accountsOf = new Set(all.map((x) => x.account));
+    const read = (on: boolean): MenuItem =>
+      on
+        ? { label: many ? 'Отметить прочитанными' : 'Отметить прочитанным', icon: 'mailread', keys: 'Shift+I', run: () => doActOn(ids, 'read', (n) => (n ? `Прочитано: ${letters(n)}` : 'Уже прочитаны')) }
+        : { label: many ? 'Отметить непрочитанными' : 'Отметить непрочитанным', icon: 'mailunread', keys: 'Shift+U', run: () => doActOn(ids, 'unread', (n) => (n ? `Не прочитано: ${letters(n)}` : 'Уже не прочитаны')) };
+    const flagged = all.length > 0 && all.every((x) => x.flags.flagged);
+    const items: MenuItem[] = [];
+    if (!many) {
+      if (rr === 'drafts') items.push({ label: 'Продолжить писать', icon: 'pen', run: () => onOpen(r, rr) });
+      else items.push({ label: 'Открыть', icon: 'mailread', run: () => onOpen(r, rr) }, ...replies(r));
+      items.push('sep');
+    }
+    if (rr !== 'drafts') {
+      if (many) items.push(read(true), read(false));
+      else items.push(read(!r.flags.seen));
+    }
+    items.push({
+      label: flagged ? 'Снять «Важное»' : many ? 'Отметить важными' : 'Отметить важным',
+      icon: 'star',
+      keys: 'S',
+      run: () => doActOn(ids, flagged ? 'unflag' : 'flag', (n) => (flagged ? `Не важное: ${letters(n)}` : n ? `Важное: ${letters(n)}` : 'Уже важные')),
+    });
+    if (rr !== 'drafts')
+      items.push({
+        label: 'В папку…',
+        icon: 'move',
+        keys: 'V',
+        off: accountsOf.size !== 1,
+        run: () => {
+          setSelected(ids);
+          setMovingSel(true);
+        },
+      });
+    if (rr === 'junk') items.push({ label: 'Не спам', icon: 'inbox', keys: '!', run: () => doActOn(ids, 'notspam', (n) => `Во «Входящие»: ${letters(n)}`) });
+    else if (!['drafts', 'sent', 'trash'].includes(rr)) items.push({ label: 'Это спам', icon: 'spam', keys: '!', run: () => doActOn(ids, 'spam', (n) => `В «Спам»: ${letters(n)}`) });
+    items.push({ label: rr === 'trash' ? 'Удалить насовсем' : 'Удалить', icon: 'trash', keys: 'Delete', danger: true, run: () => doActOn(ids, 'delete', (n) => `Удалено: ${letters(n)}`) });
+    items.push('sep');
+    if (many) items.push({ label: 'Снять выбор', icon: 'x', keys: 'Esc', run: () => setSelected([]) });
+    else items.push({ label: selected.includes(r.id) ? 'Снять выбор' : 'Выбрать', icon: 'select', keys: 'X', run: () => toggleSel(r.id) });
+    openMenu(e, many ? `Выбрано: ${letters(selected.length)}` : r.subject || 'Письмо', items);
+  };
+  // Найденное на сервере — ещё не в списке папки: открыть и ответить.
+  const foundMenu = (r: MessageRow, e: ReactMouseEvent) => openMenu(e, r.subject || 'Письмо', [{ label: 'Открыть', icon: 'mailread', run: () => onOpen(r, r.role) }, ...replies(r)]);
 
   // Строка «Рассылки» — первой в списке «Входящих», пока не ищут и не фильтруют.
   const bundleRow =
@@ -683,6 +752,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
                 selecting={selected.length > 0}
                 onSelect={() => toggleSel(r.id)}
                 onOpen={() => onOpen(r, role(r))}
+                onMenu={(e) => rowMenu(r, e)}
               />
             ))}
           </div>
@@ -744,7 +814,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
               {server.rows.length > 0 && (
                 <div className="mail-list">
                   {server.rows.map((r) => (
-                    <Row key={r.id} r={r} showPlace apart={apart} open={openId === r.id} onOpen={() => onOpen(r, r.role)} />
+                    <Row key={r.id} r={r} showPlace apart={apart} open={openId === r.id} onOpen={() => onOpen(r, r.role)} onMenu={(e) => foundMenu(r, e)} />
                   ))}
                 </div>
               )}

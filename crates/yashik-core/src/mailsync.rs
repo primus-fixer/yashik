@@ -113,6 +113,38 @@ pub(crate) async fn sync_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Sen
     Ok(stats)
 }
 
+/// Перечитать только эти папки ящика (имена на сервере) — после действий на сервере: письмо сразу видно там,
+/// куда оно попало (в «Отправленных», «Корзине», другой папке), не дожидаясь проверки всей почты.
+pub async fn sync_folders(store: &Mutex<Store>, account: &Account, names: &[String], progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<Stats, Error> {
+    if names.is_empty() {
+        return Ok(Stats::default());
+    }
+    let client = imap::connect(&account.imap, imap::mozilla_roots()).await?;
+    let mut session = imap::login(client, account, &account.imap).await?;
+    let result = folders_session(&mut session, store, account, names, progress).await;
+    let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
+    result
+}
+
+pub(crate) async fn folders_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+    store: &Mutex<Store>,
+    account: &Account,
+    names: &[String],
+    progress: &(dyn Fn(Progress) + Send + Sync),
+) -> Result<Stats, Error> {
+    let id = account::id_of(&account.email);
+    let condstore = enable_condstore(session, &account.imap).await;
+    let folders = imap::list_folders(session, &account.imap).await?;
+    with_db(store, |db| maildb::save_folders(db, &id, &folders))?;
+    let mut stats = Stats::default();
+    for f in folders.iter().filter(|f| f.selectable && names.contains(&f.name)) {
+        sync_folder(session, store, account, &id, f, condstore, &mut stats, progress).await?;
+    }
+    with_db(store, |db| maildb::prune_threads(db).map(|_| ()))?;
+    Ok(stats)
+}
+
 /// Загрузить только «Входящие» ящика — когда сервер сообщил о новом письме (IMAP IDLE): быстрее, чем весь
 /// ящик. Ящик, который ещё ни разу не загружался, ждёт полной загрузки.
 pub async fn sync_inbox(store: &Mutex<Store>, account: &Account, opts: &Options, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<Stats, Error> {
@@ -843,6 +875,34 @@ Sale!\r\n";
             let delimiter = session.list(Some(""), Some("*")).await.unwrap().try_collect::<Vec<_>>().await.unwrap().iter().find_map(|n| n.delimiter().map(str::to_string)).unwrap();
             let nested = create_folder_in(&mut session, &store, &account, &format!("Работа{delimiter}Проекты")).await.unwrap_err();
             assert!(nested.to_string().contains("нельзя"), "{nested}");
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// После действий на сервере перечитываются только папки, куда легли письма: письмо сразу видно там,
+    /// а другие папки не трогаются.
+    #[test]
+    fn only_touched_folders_are_read_again() {
+        let Some(d) = crate::imap::tests::dovecot() else { return };
+        let (dir, store) = store();
+        let server = Server::new("127.0.0.1", d.port);
+        let account = Account { email: "test@example.com".into(), login: "test".into(), ..demo("pass", server.clone()) };
+        rt().block_on(async {
+            let tcp = TcpStream::connect(("127.0.0.1", d.port)).await.unwrap();
+            let mut session = imap::login(async_imap::Client::new(tcp), &account, &server).await.unwrap();
+            session.create("Archive").await.unwrap();
+            let all = Options { since: None, max_size: MAX_SIZE };
+            let quiet = |_p: Progress| {};
+            sync_session(&mut session, &store, &account, &all, &quiet).await.unwrap();
+            let letter = |s: &str| format!("From: a@example.com\r\nSubject: {s}\r\nMessage-ID: <{s}@example.com>\r\n\r\nтекст\r\n").into_bytes();
+            session.append("Archive", None, None, &letter("archived")).await.unwrap();
+            session.append("INBOX", None, None, &letter("inbox")).await.unwrap();
+            let stats = folders_session(&mut session, &store, &account, &["Archive".to_string()], &quiet).await.unwrap();
+            assert_eq!(stats.new, 1, "только в перечитанной папке");
+            let subjects = |place: Place| maildb::list(store.lock().unwrap().conn(), &place, "", None, 10).unwrap().rows.into_iter().map(|r| r.subject).collect::<Vec<_>>();
+            assert_eq!(subjects(Place::Folder { account: "test@example.com".into(), name: "Archive".into() }), ["archived"]);
+            assert!(subjects(Place::Role(Role::Inbox)).is_empty(), "«Входящие» не перечитывались");
         });
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

@@ -13,6 +13,7 @@ import BackgroundSection from './Background';
 import ListsSection from './Lists';
 import CryptoSection from './Crypto';
 import TextsSection from './Texts';
+import SpellSection from './Spell';
 import ArchiveSection from './Archive';
 import BackupSection from './Backup';
 import ClaudeSection from './Claude';
@@ -78,6 +79,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
       <ListsSection apart={apart} onChange={onApart} />
 
       <TextsSection toast={nav.toast} synced={synced} accounts={accounts} />
+
+      <SpellSection />
 
       <CryptoSection toast={nav.toast} synced={synced} accounts={accounts} />
 
