@@ -148,6 +148,20 @@ const ownerOf = (i: number) => (SECOND.has(i) && accounts[1] ? accounts[1] : acc
 let demoFolders: { account: string; name: string; title: string }[] = [];
 /** Ящики, у которых в демо выключены уведомления. */
 const demoMuted = new Set<string>();
+/** Опечатки демо и варианты исправления. */
+const DEMO_TYPOS: Record<string, string[]> = {
+  превет: ['привет', 'прервет', 'ревет'],
+  здраствуйте: ['здравствуйте', 'здравствующие'],
+  пасибо: ['спасибо', 'паси'],
+  отчот: ['отчёт', 'отчет'],
+  вложеннии: ['вложении', 'вложение', 'вложения'],
+  преложение: ['предложение', 'приложение', 'положение'],
+  wrold: ['world', 'wold'],
+};
+/** Слова «отправленных писем» демо — для подсказок при наборе. */
+const DEMO_WORDS = ['здравствуйте', 'спасибо', 'уважением', 'отчёт', 'отправляю', 'отправлю', 'вложении', 'документы', 'договор', 'пожалуйста', 'встречу', 'Михайловский', 'терминалы', 'согласовать'];
+/** Скрытые в демо папки: «ящик|имя папки». */
+const demoHidden = new Set<string>();
 const sample = (): MessageRow[] =>
   accounts.length
     ? SAMPLE.map(([role, who, subject, hours, seen, attachments, snippet, count, list], i) => ({
@@ -471,11 +485,34 @@ export const demo: Api = {
           { email: accounts[0].email, account: accounts[0].id, name: 'Work', title: 'Работа', role: 'other', total: 12, unread: 2 },
           { email: accounts[0].email, account: accounts[0].id, name: '&BB4EQgQ7BD4ENgQ1BD0EPQRLBDU-', title: 'Отложенные', role: 'other', total: snoozes.length, unread: 0 },
           ...(accounts[1] ? [{ email: accounts[1].email, account: accounts[1].id, name: 'Projects', title: 'Проекты', role: 'other', total: 4, unread: 0 }] : []),
+          // Служебные папки Яндекса — как их отдаёт сервер: их можно скрыть контекстным меню.
+          ...accounts
+            .filter((a) => a.provider === 'yandex')
+            .flatMap((a) => [
+              { email: a.email, account: a.id, name: 'Outbox', title: 'Outbox', role: 'other', total: 0, unread: 0 },
+              { email: a.email, account: a.id, name: 'Drafts|template', title: 'Drafts|template', role: 'other', total: 0, unread: 0 },
+            ]),
           ...demoFolders
             .filter((f) => accounts.some((a) => a.id === f.account))
             .map((f) => ({ email: accounts.find((a) => a.id === f.account)?.email ?? f.account, account: f.account, name: f.name, title: f.title, role: 'other', total: 0, unread: 0 })),
-        ].sort((a, b) => a.account.localeCompare(b.account) || a.title.localeCompare(b.title, 'ru'))
+        ]
+          .map((f) => ({ ...f, hidden: demoHidden.has(`${f.account}|${f.name}`) }))
+          .sort((a, b) => a.account.localeCompare(b.account) || a.title.localeCompare(b.title, 'ru'))
       : [],
+  // Правописание в демо: несколько частых опечаток и слов для подсказок (в приложении — словари и отправленные письма).
+  spellCheck: async (words) => words.filter((w) => w.toLowerCase() in DEMO_TYPOS),
+  spellSuggest: async (word) => DEMO_TYPOS[word.toLowerCase()] ?? [],
+  wordHints: async (prefix) => {
+    const p = prefix.toLowerCase();
+    const upper = prefix[0] !== prefix[0].toLowerCase();
+    return DEMO_WORDS.filter((w) => w.toLowerCase().startsWith(p) && w.length >= prefix.length + 2)
+      .slice(0, 3)
+      .map((w) => (upper ? w[0].toUpperCase() + w.slice(1) : w));
+  },
+  folderHide: async (account, folder, hidden) => {
+    if (hidden) demoHidden.add(`${account}|${folder}`);
+    else demoHidden.delete(`${account}|${folder}`);
+  },
   folderCreate: async (account, title) => {
     const t = title.trim();
     if (!t) throw 'Впишите название папки.';

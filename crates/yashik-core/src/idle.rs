@@ -1,7 +1,8 @@
 //! Новые письма сразу (IMAP IDLE, RFC 2177). Пока «Ящик» открыт или работает в трее, у каждого ящика
 //! держится соединение с «Входящими»: сервер сам сообщает о новом письме, и «Ящик» тут же загружает почту,
-//! а не ждёт очередной проверки раз в 5 минут. Соединение обновляется раз в 25 минут (серверы закрывают
-//! молчащие дольше 30). Сервер без IDLE — проверка по расписанию, как раньше.
+//! а не ждёт очередной проверки раз в 5 минут. Каждые 4 минуты ожидание начинается заново на том же
+//! соединении: роутеры и серверы рвут молчащие соединения через несколько минут, а так соединение не молчит
+//! и оборванное сразу видно. Раз в 25 минут — новое соединение. Сервер без IDLE — проверка по расписанию.
 
 use crate::account::Account;
 use crate::imap::{self, Error};
@@ -13,6 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Через сколько обновлять соединение.
 pub const REFRESH: Duration = Duration::from_secs(25 * 60);
+
+/// Через сколько начинать ожидание заново на том же соединении (DONE и снова IDLE).
+pub const BEAT: Duration = Duration::from_secs(4 * 60);
 
 /// Чем кончилось ожидание.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +42,9 @@ pub(crate) async fn watch_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Se
         let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
         return Ok(Watch::Unsupported);
     }
-    // «Только чтение»: так сервер не снимает с писем отметку «новое».
-    imap::timed(server, session.examine("INBOX"), failed).await?;
+    // SELECT, а не EXAMINE: о новом письме во время IDLE так сообщают все серверы (отметки «прочитано» это
+    // не меняет).
+    imap::timed(server, session.select("INBOX"), failed).await?;
     let until = Instant::now() + refresh;
     loop {
         let left = until.saturating_duration_since(Instant::now());
@@ -47,20 +52,20 @@ pub(crate) async fn watch_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Se
             let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
             return Ok(Watch::Again);
         }
+        let beat = left.min(BEAT);
         let mut idle = session.idle();
         imap::timed(server, idle.init(), failed).await?;
         // Ответ «я здесь» от сервера продлевает ожидание — поэтому ещё и общий срок.
         let response = {
-            let (wait, _stop) = idle.wait_with_timeout(left);
-            tokio::time::timeout(left + Duration::from_secs(5), wait).await
+            let (wait, _stop) = idle.wait_with_timeout(beat);
+            tokio::time::timeout(beat + Duration::from_secs(5), wait).await
         };
+        // Оборванное соединение здесь и видно: DONE остаётся без ответа.
         session = imap::timed(server, idle.done(), failed).await?;
         match response {
             Ok(Ok(IdleResponse::NewData(_))) => changed(),
-            Ok(Ok(IdleResponse::Timeout)) | Err(_) => {
-                let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
-                return Ok(Watch::Again);
-            }
+            // Срок такта вышел — ждать снова на том же соединении (а общий срок — проверка в начале цикла).
+            Ok(Ok(IdleResponse::Timeout)) | Err(_) => {}
             Ok(Ok(IdleResponse::ManualInterrupt)) => return Ok(Watch::Again),
             Ok(Err(e)) => return Err(failed(e)),
         }

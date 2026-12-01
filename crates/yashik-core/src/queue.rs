@@ -395,6 +395,20 @@ pub struct Ran {
     pub done: usize,
     /// Отказы сервера — что не получилось и почему.
     pub refused: Vec<String>,
+    /// Папки, куда действия положили письма (перенос, «Корзина», копия отправленного), — их стоит перечитать
+    /// сразу, чтобы письмо было видно там, не дожидаясь проверки почты.
+    pub folders: Vec<String>,
+}
+
+/// Куда действие кладёт письмо на сервере.
+fn lands_in(job: &Job) -> Option<&str> {
+    match job {
+        Job::Move { to, .. } | Job::Unsnooze { to, .. } => Some(to),
+        Job::Append { folder, .. } | Job::Copy { folder, .. } => Some(folder),
+        Job::Send { after, .. } => after.sent.as_deref(),
+        Job::SendDraft { sent, .. } => sent.as_deref(),
+        Job::Flag { .. } | Job::Flags { .. } | Job::Expunge { .. } | Job::Purge { .. } => None,
+    }
 }
 
 fn with_db<T>(store: &Mutex<Store>, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T, Error> {
@@ -431,6 +445,11 @@ where
         let step = match perform(&q, account, &mut session, &connect, &send).await {
             Ok(()) => with_db(store, |db| finished(db, &id, &q)).map(|()| {
                 ran.done += 1;
+                if let Some(folder) = lands_in(&q.job) {
+                    if !ran.folders.iter().any(|f| f == folder) {
+                        ran.folders.push(folder.to_string());
+                    }
+                }
                 // Письмо на потом ушло — запись «отправить позже» больше не нужна ни одному устройству.
                 if let Job::Send { later: Some(rec), .. } | Job::SendDraft { later: rec, .. } = &q.job {
                     if let Ok(mut st) = store.lock() {
@@ -680,6 +699,7 @@ pub(crate) mod tests {
             // возвращается в список; отметка снимается и на сервере.
             let ran = run(&store, &account, connect, send).await.unwrap();
             assert_eq!(ran.done, 1);
+            assert!(ran.folders.is_empty(), "отметка папок не меняет: {:?}", ran.folders);
             assert_eq!(ran.refused.len(), 1, "{:?}", ran.refused);
             assert!(ran.refused[0].starts_with("Письмо не удалилось"));
             assert!(inbox().iter().any(|r| r.id == hello));
@@ -696,6 +716,8 @@ pub(crate) mod tests {
             assert_eq!(waiting().letters, 1);
             let ran = run(&store, &account, connect, send).await.unwrap();
             assert_eq!((ran.done, ran.refused.len()), (3, 0), "отправка, копия, «отвечено»: {:?}", ran.refused);
+            // Перечитать стоит «Отправленные» — туда легла копия; отметка «отвечено» папок не меняет.
+            assert_eq!(ran.folders, ["Sent"]);
             assert_eq!(delivered(&mail).iter().map(|l| l.subject.as_str()).collect::<Vec<_>>(), ["Отчёт"]);
             let mut s = connect().await.unwrap();
             assert!(remote::has_message_id(&mut s, &server, "Sent", &built.message_id).await.unwrap());

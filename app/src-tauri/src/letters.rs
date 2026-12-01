@@ -632,6 +632,7 @@ async fn send_draft(state: &AppState, mail: &Mail, draft: &Draft) -> Res<Sent> {
         Err(e) => return Err(e.to_string()),
     };
     mail.jobs();
+    crate::spell::heard(&draft.subject, &draft.html.as_deref().map(compose::html_text).unwrap_or_else(|| draft.body.clone()));
     Ok(Sent { queued })
 }
 

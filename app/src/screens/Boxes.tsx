@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
 import { api, type AccountView } from '../api';
+import { openMenu } from '../menu';
 import { Icon } from '../ui';
 
 /** Цвета значков-букв: приглушённые, различимые и в светлой, и в тёмной теме. */
@@ -117,22 +119,7 @@ export function ScopeSwitch({ accounts, avatars, scope, onScope, onAdd }: ScopeP
     setOpen(!open);
   };
   const counts = useInboxCounts(accounts, open);
-  // Закрывается нажатием мимо и клавишей Esc.
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: PointerEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      setOpen(false);
-    };
-    document.addEventListener('pointerdown', outside);
-    window.addEventListener('keydown', key, true);
-    return () => {
-      document.removeEventListener('pointerdown', outside);
-      window.removeEventListener('keydown', key, true);
-    };
-  }, [open]);
+  useDismiss(open, () => setOpen(false), [box]);
   const current = accounts.find((a) => a.id === scope) ?? null;
   return (
     <div className="scope" ref={box}>
@@ -162,12 +149,113 @@ export function ScopeSwitch({ accounts, avatars, scope, onScope, onAdd }: ScopeP
           </button>
         </div>
       )}
-      <button ref={btn} type="button" className="scope-btn" aria-haspopup="menu" aria-expanded={open} title="Какой ящик показать" onClick={toggle}>
+      <button
+        ref={btn}
+        type="button"
+        className="scope-btn"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title="Какой ящик показать"
+        onClick={toggle}
+        onContextMenu={(e) => {
+          setOpen(false);
+          openMenu(e, 'Какой ящик показать', [
+            { label: 'Все ящики', checked: scope === null, run: () => onScope(null) },
+            ...accounts.map((a) => ({ label: a.name.trim() || a.email, checked: scope === a.id, run: () => onScope(a.id) })),
+            'sep',
+            { label: 'Подключить ящик', icon: 'plus', run: onAdd },
+          ]);
+        }}
+      >
         {current ? <Avatar account={current} src={avatars[current.id]} size={28} /> : <Stack accounts={accounts} avatars={avatars} size={22} />}
         <span className="scope-name">{current ? current.name.trim() || current.email : 'Все ящики'}</span>
         <Icon name={open ? 'down' : 'up'} size={18} stroke={2} />
       </button>
     </div>
+  );
+}
+
+/** Всплывающий список закрывается нажатием мимо (мимо кнопки и самого списка) и клавишей Esc. */
+function useDismiss(open: boolean, close: () => void, inside: RefObject<HTMLElement | null>[]) {
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: PointerEvent) => !inside.some((r) => r.current?.contains(e.target as Node)) && close();
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      close();
+    };
+    document.addEventListener('pointerdown', outside);
+    window.addEventListener('keydown', key, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      window.removeEventListener('keydown', key, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+}
+
+/**
+ * Нижняя панель телефона, справа: какой ящик показан — его значок (или значки всех) и имя. Нажатие открывает
+ * над панелью тот же выбор, что внизу меню на компьютере.
+ */
+export function ScopeTab({ accounts, avatars, scope, onScope, onAdd }: ScopeProps) {
+  const [open, setOpen] = useState(false);
+  const btn = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const [bottom, setBottom] = useState(0);
+  const counts = useInboxCounts(accounts, open);
+  useDismiss(open, () => setOpen(false), [btn, list]);
+  const current = accounts.find((a) => a.id === scope) ?? null;
+  const name = current ? current.name.trim() || current.email.split('@')[0] : 'Все ящики';
+  return (
+    <>
+      <button
+        ref={btn}
+        type="button"
+        className={`scope-tab${open ? ' on' : ''}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Какой ящик показать: ${current ? current.email : 'все ящики'}`}
+        onClick={() => {
+          const nav = btn.current?.closest('.bottomnav')?.getBoundingClientRect();
+          setBottom(nav ? window.innerHeight - nav.top + 6 : 72);
+          setOpen(!open);
+        }}
+      >
+        {current ? <Avatar account={current} src={avatars[current.id]} size={24} /> : <Stack accounts={accounts} avatars={avatars} size={20} />}
+        <span className="scope-tab-name">{name}</span>
+      </button>
+      {/* Список — вне нижней панели: её оформление кнопок его не трогает. */}
+      {open &&
+        createPortal(
+          <div ref={list} className="menu scope-menu tab-menu" role="menu" aria-label="Какой ящик показать" style={{ bottom, right: 8, left: 'auto', width: 'min(340px, calc(100vw - 16px))' }}>
+            <Choices
+              accounts={accounts}
+              avatars={avatars}
+              scope={scope}
+              counts={counts}
+              role="menuitemradio"
+              onScope={(id) => {
+                onScope(id);
+                setOpen(false);
+              }}
+            />
+            <button
+              type="button"
+              role="menuitem"
+              className="scope-add"
+              onClick={() => {
+                setOpen(false);
+                onAdd();
+              }}
+            >
+              <Icon name="plus" size={18} stroke={2} /> Подключить ящик
+            </button>
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }
 

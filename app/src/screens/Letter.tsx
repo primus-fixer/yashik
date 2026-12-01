@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { api, isMobileApp, message, runsCode, type LetterView, type Person, type Plans, type ThreadLetter } from '../api';
 import { overlayOpen, useKeys } from '../keys';
 import { stored } from '@primus-fixer/kit/ui';
 import { FOLDERS } from '../folders';
+import { copy, openMenu, textItems, type MenuItem } from '../menu';
 import ListBand from './ListBand';
 import MovePicker from './MovePicker';
 import SealBand from './SealBand';
@@ -33,11 +34,24 @@ const who = (p: Person) => p.name || p.addr;
 /** «Re: Re: Отчёт» → «Отчёт»: тема цепочки — без приставок ответа и пересылки. */
 const bare = (s: string) => s.replace(/^\s*((re|fwd?|ответ|пересл)\s*(\[\d+\])?\s*:\s*)+/i, '').trim();
 
+/** Где нажали правой кнопкой в тексте письма: точка окна, ссылка под указателем, выделенный текст. */
+type BodyMenu = (at: { clientX: number; clientY: number; preventDefault: () => void }, href: string | null, selected: string) => void;
+
+/** Долгое нажатие пальцем — выделение текста системой: его меню не заменяем. */
+const byTouch = (e: Event, last: string) => ((e as PointerEvent).pointerType || last) === 'touch';
+
 /** Текст письма со ссылками, которые открываются в браузере. */
-function Text({ text }: { text: string }) {
+function Text({ text, onMenu }: { text: string; onMenu?: BodyMenu }) {
   const parts = text.split(/(https?:\/\/[^\s<>"«»]+)/g);
   return (
-    <div className="letter-text">
+    <div
+      className="letter-text"
+      onContextMenu={(e: ReactMouseEvent) => {
+        if (!onMenu || byTouch(e.nativeEvent, '')) return;
+        e.stopPropagation();
+        onMenu(e, (e.target as Element).closest('a[href]')?.getAttribute('href') ?? null, window.getSelection()?.toString() ?? '');
+      }}
+    >
       {parts.map((p, i) =>
         /^https?:\/\//.test(p) ? (
           <a
@@ -59,8 +73,10 @@ function Text({ text }: { text: string }) {
 }
 
 /** HTML письма — в изолированной рамке: без скриптов, загрузки только картинок, если их разрешили. */
-function Html({ html, images }: { html: string; images: boolean }) {
+function Html({ html, images, onMenu }: { html: string; images: boolean; onMenu?: BodyMenu }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  const menu = useRef(onMenu);
+  menu.current = onMenu;
   const doc = `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:${images ? ' https:' : ''}; style-src 'unsafe-inline'; font-src data:">
 <style>html,body{margin:0;padding:0;background:#fff;color:#15232d;font:15px/1.5 'Golos Text','Segoe UI',Roboto,Arial,sans-serif;overflow-wrap:anywhere}
@@ -77,6 +93,15 @@ body{padding:16px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0
       e.preventDefault();
       const href = a.getAttribute('href') ?? '';
       if (href) api.letterLink(href).catch(() => undefined);
+    });
+    // Правая кнопка в письме — меню «Ящика» (ссылка, выделенное, действия с письмом) у точки нажатия в окне.
+    let last = 'mouse';
+    d.addEventListener('pointerdown', (e) => void (last = e.pointerType), true);
+    d.addEventListener('contextmenu', (e) => {
+      if (!menu.current || byTouch(e, last)) return;
+      const r = f.getBoundingClientRect();
+      const href = (e.target as Element | null)?.closest?.('a[href]')?.getAttribute('href') ?? null;
+      menu.current({ clientX: r.left + e.clientX, clientY: r.top + e.clientY, preventDefault: () => e.preventDefault() }, href, d.getSelection()?.toString() ?? '');
     });
     // Картинки догружаются — высота меняется.
     d.querySelectorAll('img').forEach((img) => img.addEventListener('load', () => (f.style.height = `${d.documentElement.scrollHeight}px`)));
@@ -188,6 +213,9 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
       }),
     );
   const remove = () => l && act(() => api.letterDelete(id), (jobs) => onGone(id, 'Письмо удалено', jobs));
+  const markUnread = () => act(() => api.lettersAct([id], null, 'unread'), () => onGone(id, 'Письмо отмечено непрочитанным'));
+  const saveEml = () => act(() => api.letterSave(id).then((path) => toast(`Сохранено: ${path}`)));
+  const print = () => window.setTimeout(() => window.print(), 50);
   const spam = () => {
     if (!l || ['drafts', 'sent', 'trash'].includes(l.role)) return;
     const back = l.role === 'junk';
@@ -233,7 +261,7 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
         </button>
         {menu && (
           <span className="menu" role="menu" onClick={() => setMenu(false)}>
-            <button type="button" role="menuitem" onClick={() => act(() => api.lettersAct([id], null, 'unread'), () => onGone(id, 'Письмо отмечено непрочитанным'))}>
+            <button type="button" role="menuitem" onClick={markUnread}>
               <Icon name="mailunread" size={18} /> Отметить непрочитанным
             </button>
             {l.role !== 'drafts' && (
@@ -241,11 +269,11 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
                 <Icon name="move" size={18} /> В папку…
               </button>
             )}
-            <button type="button" role="menuitem" onClick={() => act(() => api.letterSave(id).then((path) => toast(`Сохранено: ${path}`)))}>
+            <button type="button" role="menuitem" onClick={saveEml}>
               <Icon name="download" size={18} /> Сохранить письмо (.eml)
             </button>
             {!isMobileApp && (
-              <button type="button" role="menuitem" onClick={() => window.setTimeout(() => window.print(), 50)}>
+              <button type="button" role="menuitem" onClick={print}>
                 <Icon name="print" size={18} /> Напечатать
               </button>
             )}
@@ -267,6 +295,37 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
   );
 
   const others = l ? [...l.to, ...l.cc].filter((p) => p.addr.toLowerCase() !== l.account.toLowerCase()) : [];
+  // Контекстное меню письма: сверху — то, на чём нажали (ссылка, выделенный текст, адрес, вложение), ниже —
+  // действия с письмом, как у кнопок вверху и внизу.
+  const letterItems = (): MenuItem[] =>
+    l
+      ? [
+          { label: 'Ответить', icon: 'reply', run: () => onCompose('reply', id) },
+          ...(others.length > 1 ? [{ label: 'Ответить всем', icon: 'replyall', run: () => onCompose('all', id) }] : []),
+          { label: 'Переслать', icon: 'forward', run: () => onCompose('forward', id) },
+          'sep',
+          { label: l.flags.flagged ? 'Снять «Важное»' : 'Отметить важным', icon: 'star', off: busy, run: () => void flagToggle() },
+          { label: 'Отметить непрочитанным', icon: 'mailunread', off: busy, run: markUnread },
+          ...(l.role !== 'drafts' ? [{ label: 'В папку…', icon: 'move', off: busy, run: () => setMoving(true) }] : []),
+          { label: 'Сохранить письмо (.eml)', icon: 'download', off: busy, run: saveEml },
+          ...(isMobileApp ? [] : [{ label: 'Напечатать', icon: 'print', run: print }]),
+          'sep',
+          { label: l.role === 'trash' ? 'Удалить насовсем' : 'Удалить', icon: 'trash', danger: true, off: busy, run: () => void remove() },
+        ]
+      : [];
+  const bodyMenu: BodyMenu = (at, href, selected) => openMenu(at, l?.subject || 'Письмо', [...textItems(href, selected), 'sep', ...letterItems()]);
+  const peopleMenu = (e: ReactMouseEvent, people: Person[]) => {
+    const sel = window.getSelection()?.toString() ?? '';
+    openMenu(e, 'Адреса', [
+      ...(sel.trim() ? textItems(null, sel) : []),
+      people.length === 1
+        ? { label: 'Копировать адрес', icon: 'copy', run: () => copy(people[0].addr) }
+        : { label: 'Копировать адреса', icon: 'copy', run: () => copy(people.map((p) => p.addr).join(', ')) },
+      ...(people.length === 1 && people[0].name ? [{ label: 'Копировать имя и адрес', icon: 'copy', run: () => copy(`${people[0].name} <${people[0].addr}>`) }] : []),
+      'sep',
+      ...letterItems(),
+    ]);
+  };
   return (
     <>
       {single && <Top pane={pane} onBack={onBack} right={tools} />}
@@ -306,13 +365,21 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
             {single && <h1 className="letter-subject">{l.subject || '(без темы)'}</h1>}
             <div className="letter-meta">
               {single && (
-                <p>
+                <p onContextMenu={(e) => peopleMenu(e, [l.from])}>
                   <b>{who(l.from)}</b>
                   {l.from.name && <span className="muted"> {l.from.addr}</span>}
                 </p>
               )}
-              {l.to.length > 0 && <p className="small muted">кому: {l.to.map(who).join(', ')}</p>}
-              {l.cc.length > 0 && <p className="small muted">копия: {l.cc.map(who).join(', ')}</p>}
+              {l.to.length > 0 && (
+                <p className="small muted" onContextMenu={(e) => peopleMenu(e, l.to)}>
+                  кому: {l.to.map(who).join(', ')}
+                </p>
+              )}
+              {l.cc.length > 0 && (
+                <p className="small muted" onContextMenu={(e) => peopleMenu(e, l.cc)}>
+                  копия: {l.cc.map(who).join(', ')}
+                </p>
+              )}
               {single ? (
                 <p className="small muted">
                   {l.date ? fullDate(l.date) : ''}
@@ -339,12 +406,22 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
             </div>
           )}
 
-          {l.html ? <Html html={l.html} images={images || (auto && l.role !== 'junk')} /> : <Text text={l.text} />}
+          {l.html ? <Html html={l.html} images={images || (auto && l.role !== 'junk')} onMenu={bodyMenu} /> : <Text text={l.text} onMenu={bodyMenu} />}
 
           {l.attachments.length > 0 && (
             <div className="folder-list">
               {l.attachments.map((a) => (
-                <div key={a.index} className="folder-row attach-row">
+                <div
+                  key={a.index}
+                  className="folder-row attach-row"
+                  onContextMenu={(e) =>
+                    openMenu(e, a.name, [
+                      ...(!isMobileApp && !runsCode(a.name) ? [{ label: 'Открыть', icon: 'external', off: busy, run: () => act(() => api.attachmentOpen(id, a.index)) }] : []),
+                      { label: 'Сохранить', icon: 'download', off: busy, run: () => act(() => api.attachmentSave(id, a.index).then((path) => toast(`Сохранено: ${path}`))) },
+                      { label: 'Копировать имя файла', icon: 'copy', run: () => copy(a.name) },
+                    ])
+                  }
+                >
                   <Icon name="clip" />
                   <span className="lines">
                     <span className="title">{a.name}</span>

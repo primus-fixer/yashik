@@ -100,7 +100,8 @@ export type Template = { id: string; title: string; subject: string; body: strin
 export type ClaudeStatus = { desktop: boolean; on: boolean; write: boolean; boxes: { account: string; email: string; visible: boolean }[]; actions: ClaudeAction[] };
 
 /** Своя папка ящика: имя на сервере и для экрана, сколько писем и непрочитанных. */
-export type BoxFolder = { email: string; account: string; name: string; title: string; role: string; total: number; unread: number };
+/** Своя папка ящика; hidden — скрыта по желанию из меню и «Папок» (настройка устройства). */
+export type BoxFolder = { email: string; account: string; name: string; title: string; role: string; total: number; unread: number; hidden: boolean };
 
 /** Фильтры списка и поиска: везде (кроме «Спама» и «Корзины»), непрочитанные, важные, с вложениями, новее since. */
 /** lists: true — только рассылки, false — без них, null — все. */
@@ -262,6 +263,11 @@ const real = {
   unread: (account?: string | null) => call<Record<string, number>>('unread', { account: account ?? null }),
   /** Новая своя папка ящика на сервере; возвращает её имя на сервере. */
   folderCreate: (account: string, title: string) => call<string>('folder_create', { account, title }),
+  folderHide: (account: string, folder: string, hidden: boolean) => call<void>('folder_hide', { account, folder, hidden }),
+  /** Правописание: какие слова написаны с ошибкой, варианты исправления, подсказки к началу слова. */
+  spellCheck: (words: string[]) => call<string[]>('spell_check', { words }),
+  spellSuggest: (word: string) => call<string[]>('spell_suggest', { word }),
+  wordHints: (prefix: string) => call<string[]>('word_hints', { prefix }),
   /** Значок ящика — снимок профиля, если служба его отдаёт (Mail.ru); иначе null — экран рисует букву. */
   accountAvatar: (id: string) => call<string | null>('account_avatar', { id }),
   /** Настройки ящика на этом устройстве: уведомления о его новых письмах. */

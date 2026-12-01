@@ -177,6 +177,11 @@ fn letters(n: u32) -> &'static str {
     }
 }
 
+/// Окно «Ящика» на виду и в фокусе: на него смотрят — «Входящие» проверяются чаще.
+pub fn watched(app: &AppHandle) -> bool {
+    FRONT.load(Ordering::Relaxed) && visible(app)
+}
+
 fn visible(app: &AppHandle) -> bool {
     app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
 }

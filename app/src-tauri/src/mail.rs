@@ -156,6 +156,9 @@ pub fn mail_page(app: tauri::AppHandle, provider: Provider, page: String) -> Res
 /// Как часто загружать письма, пока приложение открыто. О новых письмах во «Входящих» серверы с IMAP IDLE
 /// сообщают сразу — тогда загружаются «Входящие» этого ящика, не дожидаясь проверки.
 const EVERY: Duration = Duration::from_secs(300);
+/// Пока на окно смотрят, «Входящие» проверяются ещё и так часто — на случай, если сервер или сеть не дали
+/// узнать о новом письме сразу (IDLE).
+const WATCHED_EVERY: i64 = 90;
 
 /// Загрузка писем: при запуске, раз в 5 минут, после подключения ящика и по кнопке. Действия с письмами
 /// (отметки, удаление, черновики, отправка без связи) уходят на сервер отдельным быстрым проходом очереди.
@@ -196,6 +199,16 @@ impl Mail {
             inbox_wake: tokio::sync::Notify::new(),
             accounts: tokio::sync::Notify::new(),
             status: Mutex::new(Status::default()),
+        }
+    }
+
+    /// Проверить «Входящие» всех ящиков (на окно смотрят — проверка чаще).
+    fn all_inboxes(&self, accounts: &[String]) {
+        let mut list = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        for a in accounts {
+            if !list.contains(a) {
+                list.push(a.clone());
+            }
         }
     }
 
@@ -246,25 +259,43 @@ pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut next = Next::Full;
         let mut last_full = 0;
+        let mut last_inbox = 0;
         loop {
             match next {
-                Next::Inbox => run_inbox(&app).await,
+                Next::Inbox => {
+                    run_inbox(&app).await;
+                    last_inbox = now();
+                }
                 Next::Full | Next::Jobs => {
                     if run(&app, matches!(next, Next::Full)).await {
                         last_full = now();
+                        last_inbox = now();
                     }
                 }
             }
             let mail = app.state::<Mail>();
-            // Проснуться к ближайшему сроку («отложить», «отправить позже»), но не реже, чем раз в 5 минут.
+            // Проснуться к ближайшему сроку («отложить», «отправить позже»), но не реже, чем раз в 5 минут,
+            // а пока на окно смотрят, — раз в полторы минуты: проверить «Входящие».
             let soon = app.state::<AppState>().store_bg().ok().and_then(|st| later::next_wake(&st));
             let every = EVERY.as_secs() as i64;
-            let wait = soon.map_or(every, |t| (t - now()).clamp(1, every));
+            let watched = crate::background::watched(&app);
+            let tick = if watched { WATCHED_EVERY } else { every };
+            let wait = soon.map_or(tick, |t| (t - now()).clamp(1, tick));
             next = tokio::select! {
                 _ = mail.wake.notified() => Next::Full,
                 _ = mail.jobs.notified() => Next::Jobs,
                 _ = mail.inbox_wake.notified() => Next::Inbox,
-                _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => if now() - last_full >= every { Next::Full } else { Next::Jobs },
+                _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => {
+                    if now() - last_full >= every {
+                        Next::Full
+                    } else if crate::background::watched(&app) && now() - last_inbox >= WATCHED_EVERY {
+                        let ids: Vec<String> = app.state::<AppState>().store_bg().map(|st| st.list::<Account>(account::KIND).unwrap_or_default().iter().map(|a| account::id_of(&a.email)).collect()).unwrap_or_default();
+                        mail.all_inboxes(&ids);
+                        Next::Inbox
+                    } else {
+                        Next::Jobs
+                    }
+                }
             };
         }
     });
@@ -330,19 +361,36 @@ fn idle_start(app: AppHandle) {
 async fn idle_watch(app: AppHandle, account: Account) {
     let id = account::id_of(&account.email);
     let mut pause = Duration::from_secs(30);
+    let mut broken = false;
     loop {
         let wake = {
             let app = app.clone();
             let id = id.clone();
             move || app.state::<Mail>().inbox(&id)
         };
+        // Соединение рвалось — то, что пришло за это время, загрузить сейчас.
+        if broken {
+            app.state::<Mail>().inbox(&id);
+        }
+        let started = std::time::Instant::now();
         match yashik_core::idle::watch(&account, &wake).await {
-            Ok(yashik_core::idle::Watch::Again) => pause = Duration::from_secs(30),
+            Ok(yashik_core::idle::Watch::Again) => {
+                pause = Duration::from_secs(30);
+                broken = false;
+            }
             Ok(yashik_core::idle::Watch::Unsupported) => return,
             Err(yashik_core::imap::Error::Login(_)) => tokio::time::sleep(Duration::from_secs(30 * 60)).await,
             Err(_) => {
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(Duration::from_secs(600));
+                broken = true;
+                // Оборвалось после долгой работы (роутер, сон компьютера, сервер) — сразу снова;
+                // не соединяется вовсе — всё реже, до 10 минут.
+                if started.elapsed() >= Duration::from_secs(120) {
+                    pause = Duration::from_secs(30);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(600));
+                }
             }
         }
     }
@@ -407,17 +455,30 @@ async fn run(app: &AppHandle, full: bool) -> bool {
     // Очередь — у ящиков, где в ней что-то есть.
     let busy: Vec<String> = state.store_bg().ok().and_then(|st| queue::accounts(st.conn()).ok()).unwrap_or_default();
     let mut refused = Vec::new();
+    let mut touched: Vec<(&Account, Vec<String>)> = Vec::new();
     for a in accounts.iter().filter(|a| busy.contains(&account::id_of(&a.email))) {
         if let Ok(ran) = queue::run_account(&store, a).await {
             refused.extend(ran.refused);
+            if !ran.folders.is_empty() {
+                touched.push((a, ran.folders));
+            }
         }
     }
     if !full {
+        // Действия дошли до сервера — перечитать папки, куда легли письма: отправленное сразу видно
+        // в «Отправленных», перенесённое — в папке, удалённое — в «Корзине».
+        let quiet = |_p: mailsync::Progress| {};
+        for (a, folders) in &touched {
+            let _ = mailsync::sync_folders(&store, a, folders, &quiet).await;
+        }
         let w = waiting();
         mail.update(app, |s| {
             s.waiting = w;
             s.refused.extend(refused);
         });
+        if !touched.is_empty() {
+            crate::background::after_sync(app);
+        }
         return false;
     }
     mail.update(app, |s| {
@@ -589,6 +650,16 @@ pub fn unread(state: State<'_, AppState>, account: Option<String>) -> Res<HashMa
 pub async fn folder_create(state: State<'_, AppState>, account: String, title: String) -> Res<String> {
     let a = state.store()?.list::<Account>(account::KIND).map_err(err)?.into_iter().find(|a| account::id_of(&a.email) == account).ok_or("Этот ящик уже отключён")?;
     mailsync::create_folder(&state.store, &a, &title).await.map_err(|e| e.to_string())
+}
+
+/// Скрыть свою папку ящика из меню и списка «Папки» или вернуть её (настройка устройства, на сервере ничего не меняется).
+#[tauri::command]
+pub fn folder_hide(state: State<'_, AppState>, account: String, folder: String, hidden: bool) -> Res<()> {
+    if maildb::hide_folder(state.store()?.conn(), &account, &folder, hidden).map_err(err)? {
+        Ok(())
+    } else {
+        Err("Этой папки уже нет: её удалили на сервере или отключили ящик".into())
+    }
 }
 
 /// Сколько хранится значок ящика: снимок профиля иногда меняют.

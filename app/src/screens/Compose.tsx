@@ -4,6 +4,8 @@ import { api, inApp, isMobileApp, message, type AccountView, type Draft, type Fi
 import { htmlToText, insertTemplate, ownEnd, swapSignature, textToHtml } from '../rich';
 import { Header, Icon } from '../ui';
 import Editor from './Editor';
+import SpellArea from './SpellArea';
+import { spellMode } from '../spell';
 import When, { whenText } from './When';
 
 type Props = {
@@ -80,6 +82,8 @@ function Addresses({ label, value, onChange, disabled, autoFocus }: { label: str
 
 /** Новое письмо, ответ или пересылка: от какого ящика, кому, тема, текст. Простой текст; оформление — позже. */
 export default function Compose({ draft, planned: plannedAt, onClose, toast }: Props) {
+  // Тему проверяет только системная проверка: свои подчёркивания внутри однострочного поля не нарисовать.
+  const [subjectSpell] = useState(() => spellMode() === 'system');
   const [planned, setPlanned] = useState<Later | null>(plannedAt);
   const [picking, setPicking] = useState(false);
   // Оформление: черновик с HTML — с ним; иначе — как в прошлый раз (на этом устройстве).
@@ -336,7 +340,7 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
         )}
         <label className="field">
           <span>Тема</span>
-          <input type="text" value={d.subject} disabled={locked} onChange={(e) => set({ subject: e.target.value })} />
+          <input type="text" lang="ru" spellCheck={subjectSpell} value={d.subject} disabled={locked} onChange={(e) => set({ subject: e.target.value })} />
         </label>
         <div className="field">
           <div className="compose-text-head">
@@ -369,14 +373,11 @@ export default function Compose({ draft, planned: plannedAt, onClose, toast }: P
           {rich ? (
             <Editor key={editorKey} html={d.html ?? ''} disabled={locked} focusStart={!!d.answers} onChange={(html) => set({ html })} onFiles={attach} />
           ) : (
-            <textarea
-              ref={body}
-              className="input compose-body"
-              rows={14}
-              aria-label="Текст"
+            <SpellArea
+              areaRef={body}
               value={d.body}
               disabled={locked}
-              onChange={(e) => set({ body: e.target.value })}
+              onChange={(v) => set({ body: v })}
               onPaste={(e) => {
                 // Вставили снимок экрана или файл — он становится вложением.
                 const list = [...e.clipboardData.files];

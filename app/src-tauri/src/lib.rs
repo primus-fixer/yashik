@@ -23,6 +23,7 @@ mod texts;
 mod letters;
 mod mail;
 mod names;
+mod spell;
 
 use kit_tauri::guard::{self, Lock};
 
@@ -326,6 +327,10 @@ pub fn run() {
             letters::later_cancel,
             mail::plans,
             mail::box_folders,
+            mail::folder_hide,
+            spell::spell_check,
+            spell::spell_suggest,
+            spell::word_hints,
             background::background_get,
             archive::archive_make,
             claude::claude_status,
