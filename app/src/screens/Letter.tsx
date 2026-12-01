@@ -80,10 +80,33 @@ body{padding:16px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0
 
 type Mode = 'reply' | 'all' | 'forward';
 
+/**
+ * Верх письма: поверх списка — «Назад» слева и кнопки письма справа; рядом со списком — кнопки письма
+ * и за ними, в правом верхнем углу, «Закрыть письмо».
+ */
+function Top({ pane, onBack, right }: { pane?: boolean; onBack: () => void; right?: ReactNode }) {
+  if (!pane) return <Header title="" onBack={onBack} right={right} />;
+  return (
+    <div className="topbar pane-top">
+      <span />
+      <span className="topbar-tools">
+        {right}
+        <button type="button" className="icon-btn pane-close" aria-label="Закрыть письмо" onClick={onBack}>
+          <Icon name="x" size={22} stroke={2} />
+        </button>
+      </span>
+    </div>
+  );
+}
+
 type BodyProps = {
   id: number;
   /** Одно письмо — тема, кнопки «важное» и «удалить» в заголовке экрана; в цепочке — у каждого письма. */
   single: boolean;
+  /** Письмо рядом со списком: клавиши действий — у списка, вверху — «Закрыть письмо». */
+  pane?: boolean;
+  /** Меняется — письмо перечитывается (отметки поменяли в списке). */
+  rev?: number;
   onBack: () => void;
   onCompose: (mode: Mode, id: number) => void;
   /** Письмо ушло с экрана: удалено или отложено — и что об этом сказать. */
@@ -99,7 +122,7 @@ type BodyProps = {
 };
 
 /** Письмо целиком: кто и кому, картинки по нажатию, текст или HTML, вложения, ответ. */
-function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toast, several, head }: BodyProps) {
+function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, onFlags, toast, several, head }: BodyProps) {
   const [l, setL] = useState<LetterView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [images, setImages] = useState(false);
@@ -136,7 +159,7 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, images]);
+  }, [id, images, rev]);
 
   const act = <T,>(f: () => Promise<T>, done?: (r: T) => void) => {
     setBusy(true);
@@ -147,6 +170,7 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
   };
 
   // Клавиши одного письма (в цепочке у каждого письма свои кнопки): важное, непрочитанное, в папку, спам, удалить.
+  // Рядом со списком эти клавиши — у списка: они работают с его строкой, а без неё — с открытым письмом.
   const flagToggle = () =>
     l &&
     act(() =>
@@ -170,7 +194,7 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
       Delete: () => void remove(),
       'Shift+Digit3': () => void remove(),
     },
-    single && !!l && !busy,
+    single && !pane && !!l && !busy,
   );
 
   const snoozed = l?.message_id ? plans?.snoozes.find((z) => z.message_id === l.message_id && z.account === l.account.toLowerCase()) : undefined;
@@ -237,7 +261,7 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
   const others = l ? [...l.to, ...l.cc].filter((p) => p.addr.toLowerCase() !== l.account.toLowerCase()) : [];
   return (
     <>
-      {single && <Header title="" onBack={onBack} right={tools} />}
+      {single && <Top pane={pane} onBack={onBack} right={tools} />}
       {head}
       {moving && l && (
         <MovePicker
@@ -358,11 +382,17 @@ function LetterBody({ id, single, onBack, onCompose, onGone, plans, onFlags, toa
 
 type Props = {
   id: number;
+  /** Письмо рядом со списком, а не поверх него. */
+  pane?: boolean;
+  /** Меняется — цепочка перечитывается (отметки поменяли в списке). */
+  rev?: number;
   onBack: () => void;
   /** Ответить, ответить всем, переслать — открыть новое письмо. */
   onCompose: (mode: Mode, id: number) => void;
   /** Цепочка опустела (письмо удалено или отложено) — вернуться к списку и сказать об этом. */
   onGone: (text: string, undo?: number[]) => void;
+  /** Письма цепочки прочитали, отметили или одно из них убрали — списку и счётчикам перечитаться. */
+  onChange?: () => void;
   toast: (text: string, undo?: number[]) => void;
   /** Подключено несколько ящиков — показать, в каком письмо. */
   several: boolean;
@@ -377,11 +407,13 @@ const plural = (n: number) => {
 };
 
 /** Открытое письмо, а если оно в цепочке — вся цепочка: непрочитанные и последнее развёрнуты, остальные — строкой. */
-export default function Letter({ id, onBack, onCompose, onGone, toast, several }: Props) {
+export default function Letter({ id, pane, rev = 0, onBack, onCompose, onGone, onChange, toast, several }: Props) {
   const [items, setItems] = useState<ThreadLetter[] | null>(null);
   const [open, setOpen] = useState<number[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [plans, setPlans] = useState<Plans | null>(null);
+  // Цепочку перечитали (rev) — развёрнутые письма остаются как были.
+  const loaded = useRef(false);
 
   useEffect(() => {
     api.plans().then(setPlans, () => undefined);
@@ -393,6 +425,8 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
       (list) => {
         if (!live) return;
         setItems(list);
+        if (loaded.current) return;
+        loaded.current = true;
         setOpen(list.filter((l, i) => !l.flags.seen || l.id === id || i === list.length - 1).map((l) => l.id));
       },
       (e) => live && setError(message(e)),
@@ -400,17 +434,24 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
     return () => {
       live = false;
     };
-  }, [id]);
+  }, [id, rev]);
 
   const gone = (lid: number, text: string, undo?: number[]) => {
     const rest = (items ?? []).filter((l) => l.id !== lid);
     if (rest.length === 0) return onGone(text, undo);
     toast(text, undo);
     setItems(rest);
+    onChange?.();
   };
-  const flags = (lid: number, f: ThreadLetter['flags']) => setItems((list) => list && list.map((l) => (l.id === lid ? { ...l, flags: f } : l)));
+  // Письмо открылось (прочитано) или его отметили: списку — перечитаться, если что-то поменялось.
+  const flags = (lid: number, f: ThreadLetter['flags']) => {
+    const was = items?.find((l) => l.id === lid)?.flags;
+    setItems((list) => list && list.map((l) => (l.id === lid ? { ...l, flags: f } : l)));
+    if (!was || was.seen !== f.seen || was.flagged !== f.flagged) onChange?.();
+  };
   const toggle = (lid: number) => setOpen((o) => (o.includes(lid) ? o.filter((x) => x !== lid) : [...o, lid]));
-  // R, A, F — ответ на последнее письмо цепочки; U и Esc — к списку (Esc сначала закрывает меню и выборы).
+  // R, A, F — ответ на последнее письмо цепочки; U и Esc — к списку (Esc сначала закрывает меню и выборы,
+  // а рядом со списком — ещё и выбор писем в нём).
   const last = items?.[items.length - 1]?.id;
   useKeys(
     {
@@ -418,7 +459,7 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
       KeyA: () => void (last && onCompose('all', last)),
       KeyF: () => void (last && onCompose('forward', last)),
       KeyU: () => onBack(),
-      Escape: () => (overlayOpen() ? false : onBack()),
+      Escape: () => (overlayOpen() || (pane && document.querySelector('.select-bar')) ? false : onBack()),
     },
     !!items,
   );
@@ -426,7 +467,7 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
   if (error || !items)
     return (
       <div className="stack letter">
-        <Header title="" onBack={onBack} />
+        <Top pane={pane} onBack={onBack} />
         {error ? <p className="warn-text">{error}</p> : <p className="muted">Открываю письмо…</p>}
       </div>
     );
@@ -434,13 +475,13 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
   if (items.length === 1)
     return (
       <div className="stack letter">
-        <LetterBody id={items[0].id} single onBack={onBack} onCompose={onCompose} onGone={gone} plans={plans} toast={toast} several={several} />
+        <LetterBody id={items[0].id} single pane={pane} rev={rev} onBack={onBack} onCompose={onCompose} onGone={gone} plans={plans} onFlags={flags} toast={toast} several={several} />
       </div>
     );
 
   return (
     <div className="stack letter">
-      <Header title="" onBack={onBack} />
+      <Top pane={pane} onBack={onBack} />
       <div className="stack-s">
         <h1 className="letter-subject">{bare(items[0].subject) || '(без темы)'}</h1>
         <p className="small muted">
@@ -470,7 +511,7 @@ export default function Letter({ id, onBack, onCompose, onGone, toast, several }
           );
           return (
             <section key={l.id} className={`thread-letter${expanded ? ' open' : ''}`}>
-              {expanded ? <LetterBody id={l.id} single={false} onBack={onBack} onCompose={onCompose} onGone={gone} plans={plans} onFlags={flags} toast={toast} several={several} head={head} /> : head}
+              {expanded ? <LetterBody id={l.id} single={false} pane={pane} rev={rev} onBack={onBack} onCompose={onCompose} onGone={gone} plans={plans} onFlags={flags} toast={toast} several={several} head={head} /> : head}
             </section>
           );
         })}

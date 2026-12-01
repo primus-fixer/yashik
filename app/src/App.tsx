@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LockScreen, PinFlow, applyTheme, store, stored, type PinMode, type ThemeMode } from '@primus-fixer/kit/ui';
-import { api, LOCKED, message, type Draft, type Later, type LockStatus, type MailStatus, type MessageRow } from './api';
+import { api, isMobileApp, LOCKED, message, type Draft, type LetterAction, type Later, type LockStatus, type MailStatus, type MessageRow } from './api';
 import { Icon, NAME, NAME_ACC } from './ui';
 import { shownFolders, type FolderId } from './folders';
 import Compose from './screens/Compose';
@@ -47,17 +47,22 @@ const TABS: { id: Tab; route: Route; label: string; icon: string }[] = [
 const tabOf = (r: Route): Tab => (r.name === 'folder' ? (r.id === 'inbox' ? 'inbox' : 'folders') : r.name === 'box' ? 'folders' : r.name === 'folders' || r.name === 'settings' ? r.name : 'inbox');
 const same = (a: Route, b: Route) => a.name === b.name && (a.name !== 'folder' || (b.name === 'folder' && a.id === b.id));
 
-function useWide(): boolean {
-  const query = '(min-width: 900px)';
-  const [wide, setWide] = useState(() => window.matchMedia(query).matches);
+function useMedia(query: string): boolean {
+  const [on, setOn] = useState(() => window.matchMedia(query).matches);
   useEffect(() => {
     const mq = window.matchMedia(query);
-    const on = () => setWide(mq.matches);
-    mq.addEventListener('change', on);
-    return () => mq.removeEventListener('change', on);
-  }, []);
-  return wide;
+    const change = () => setOn(mq.matches);
+    mq.addEventListener('change', change);
+    return () => mq.removeEventListener('change', change);
+  }, [query]);
+  return on;
 }
+
+/** Где открывается письмо на компьютере: поверх списка (вместо него) или рядом со списком. */
+export type Reading = 'over' | 'side';
+
+/** Все прокрутки экрана — к началу: обычный экран и обе половины «рядом со списком». */
+const toTop = () => document.querySelectorAll('.main, .split-list, .split-letter').forEach((el) => el.scrollTo(0, 0));
 
 export default function App() {
   const [route, setRoute] = useState<Route>(INBOX);
@@ -84,13 +89,39 @@ export default function App() {
   const [apart, setApart] = useState(true);
   const [scheme, setScheme] = useState(() => stored('yashik.scheme', 'shield'));
   const [mode, setMode] = useState<ThemeMode>(() => stored('yashik.mode', 'system') as ThemeMode);
-  const wide = useWide();
+  const wide = useMedia('(min-width: 900px)');
+  // Рядом со списком письму нужно место: в окне уже 1100 точек оно всё равно открывается поверх.
+  const roomy = useMedia('(min-width: 1100px)');
+  const [reading, setReading] = useState<Reading>(() => (stored('yashik.reading', 'over') === 'side' ? 'side' : 'over'));
+  const split = !isMobileApp && roomy && reading === 'side';
+  // Письмо, открытое рядом со списком; listRev — список перечитывается, paneRev — письмо (отметки поменяли в списке).
+  const [peek, setPeek] = useState<number | null>(null);
+  const [listRev, setListRev] = useState(0);
+  const [paneRev, setPaneRev] = useState(0);
+  // С письмами что-то сделали из списка — непрочитанные в меню пересчитываются.
+  const [countRev, setCountRev] = useState(0);
+  const pane = useRef<HTMLDivElement>(null);
+  // Открыли цепочку — прочитано сразу несколько писем: список перечитывается один раз.
+  const bump = useRef(0);
+  const listChanged = useCallback(() => {
+    window.clearTimeout(bump.current);
+    bump.current = window.setTimeout(() => setListRev((n) => n + 1), 150);
+  }, []);
 
   useEffect(() => {
     applyTheme(scheme, mode);
     store('yashik.scheme', scheme);
     store('yashik.mode', mode);
   }, [scheme, mode]);
+
+  useEffect(() => {
+    store('yashik.reading', reading);
+  }, [reading]);
+
+  // Другое письмо рядом со списком — с начала. (scrollTo в новых Chromium возвращает Promise — не отдавать его React.)
+  useEffect(() => {
+    pane.current?.scrollTo(0, 0);
+  }, [peek]);
 
   /** Экран входа — только если его ещё нет на экране (он сам спросит отпечаток). */
   const showLock = useCallback(() => {
@@ -178,7 +209,7 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     api.unread().then(setUnread, () => undefined);
-  }, [ready, synced, accountsRev, mailRev, apart]);
+  }, [ready, synced, accountsRev, mailRev, apart, listRev, countRev]);
 
   useEffect(() => {
     if (ready) api.listsGet().then(setApart, () => undefined);
@@ -243,7 +274,9 @@ export default function App() {
       go: (r) => {
         setHistory([...history.slice(-20), route]);
         setRoute(r);
-        document.querySelector('.main')?.scrollTo(0, 0);
+        // Письмо рядом со списком остаётся, пока пишут ответ: вернутся — оно на месте.
+        if (r.name !== 'compose') setPeek(null);
+        toTop();
       },
       back: () => {
         setRoute(history[history.length - 1] ?? INBOX);
@@ -258,7 +291,8 @@ export default function App() {
   const goTop = (r: Route) => {
     setHistory([]);
     setRoute(r);
-    document.querySelector('.main')?.scrollTo(0, 0);
+    setPeek(null);
+    toTop();
   };
 
   /** Настройки, раздел «Ящики» — открытым. */
@@ -302,8 +336,36 @@ export default function App() {
         ([draft, plans]) => nav.go({ name: 'compose', draft, planned: plans.laters.find((l) => l.message_id === row.message_id) ?? null }),
         (e) => setToast(message(e)),
       );
+    else if (split) setPeek(row.id);
     else nav.go({ name: 'letter', id: row.id });
   };
+  /** Ответить, ответить всем, переслать — новое письмо на весь экран. */
+  const reply = (mode: 'reply' | 'all' | 'forward', lid: number) => api.composeReply(lid, mode).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)));
+  const listed = route.name === 'folder' || route.name === 'box';
+  const paned = ready && split && listed;
+  // Окно сузилось, а письмо открыто рядом со списком, — оно открывается поверх списка.
+  useEffect(() => {
+    if (split || peek === null || !listed) return;
+    nav.go({ name: 'letter', id: peek });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [split, listed]);
+  /** Закрыть письмо рядом со списком: клавиатура — снова на его строке. */
+  const closePane = () => {
+    const id = peek;
+    setPeek(null);
+    window.setTimeout(() => document.querySelector<HTMLElement>(`.split-list .mail-row[data-id="${id}"]`)?.focus(), 0);
+  };
+  /**
+   * В списке что-то сделали с письмами: счётчики непрочитанных — пересчитать. Если среди них письмо, открытое
+   * рядом: ушло из папки или стало непрочитанным — закрыть его, поменялась отметка «важное» — перечитать.
+   */
+  const acted = (ids: number[], action: LetterAction) => {
+    setCountRev((n) => n + 1);
+    if (!paned || peek === null || !ids.includes(peek)) return;
+    if (action === 'flag' || action === 'unflag') setPaneRev((n) => n + 1);
+    else if (action !== 'read') setPeek(null);
+  };
+  const paneProps = paned ? { openId: peek, changed: listRev, onActed: acted } : { onActed: acted };
   // Меню и нижняя панель подсвечивают раздел, из которого открыли письмо.
   const base = route.name === 'letter' || route.name === 'compose' ? (history[0] ?? INBOX) : route;
   const showFab = !wide && (route.name === 'folder' || route.name === 'folders' || route.name === 'box');
@@ -325,6 +387,8 @@ export default function App() {
         accounts={accounts}
         apart={apart}
         onApart={changeApart}
+        reading={reading}
+        onReading={setReading}
       />
     );
   else if (route.name === 'folders')
@@ -347,11 +411,12 @@ export default function App() {
         id={route.id}
         several={accounts > 1}
         onBack={nav.back}
-        onCompose={(mode, lid) => api.composeReply(lid, mode).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)))}
+        onCompose={reply}
         onGone={(text, jobs) => {
           setToast(text, jobs);
           nav.back();
         }}
+        onChange={listChanged}
         toast={setToast}
       />
     );
@@ -371,6 +436,7 @@ export default function App() {
         onBack={() => (history.length ? nav.back() : goTop({ name: 'folders' }))}
         onOpen={open}
         toast={setToast}
+        {...paneProps}
       />
     );
   else {
@@ -393,6 +459,7 @@ export default function App() {
         onOpen={open}
         onFolder={(f) => nav.go({ name: 'folder', id: f })}
         toast={setToast}
+        {...paneProps}
       />
     );
   }
@@ -420,9 +487,47 @@ export default function App() {
           })}
         </aside>
       )}
-      <main className="main">
-        <div className={`inner${showFab ? ' with-fab' : ''}`}>{body}</div>
-      </main>
+      {paned ? (
+        <main className="main split">
+          <div className="split-list">
+            <div className="inner">{body}</div>
+          </div>
+          {/* Нажали в письмо — фокус у этой половины: стрелки и пробел листают письмо, а не список. */}
+          <div className="split-letter" ref={pane} tabIndex={-1}>
+            {peek !== null ? (
+              <div className="inner">
+                <Letter
+                  key={peek}
+                  id={peek}
+                  pane
+                  rev={paneRev}
+                  several={accounts > 1}
+                  onBack={closePane}
+                  onCompose={reply}
+                  onGone={(text, jobs) => {
+                    setToast(text, jobs);
+                    setPeek(null);
+                    listChanged();
+                  }}
+                  onChange={listChanged}
+                  toast={setToast}
+                />
+              </div>
+            ) : (
+              <div className="empty split-empty">
+                <div className="empty-icon">
+                  <Icon name="mailread" size={32} />
+                </div>
+                <p className="muted">Выберите письмо в списке — оно откроется здесь.</p>
+              </div>
+            )}
+          </div>
+        </main>
+      ) : (
+        <main className="main">
+          <div className={`inner${showFab ? ' with-fab' : ''}`}>{body}</div>
+        </main>
+      )}
       {showFab && (
         <button type="button" className="fab" aria-label="Написать письмо" onClick={write}>
           <Icon name="pen" size={24} stroke={2} />

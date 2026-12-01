@@ -79,6 +79,12 @@ type Props = {
   onOpen: (row: MessageRow, role: string) => void;
   /** Подсказка внизу; `undo` — номера действий для «Отменить». */
   toast: (text: string, undo?: number[]) => void;
+  /** Письмо открыто рядом со списком — его строка подсвечена; клавиши действий без выбора работают и с ним. */
+  openId?: number | null;
+  /** Меняется — список перечитывается столько, сколько уже показано (письмо рядом прочитали, отметили, убрали). */
+  changed?: number;
+  /** С письмами что-то сделали из списка — для счётчиков непрочитанных и письма, открытого рядом. */
+  onActed?: (ids: number[], action: LetterAction) => void;
 };
 
 /** Строка списка: кто, тема, начало текста; когда, «важное», вложения. В поиске «везде» — ещё и папка. */
@@ -88,13 +94,15 @@ type RowProps = {
   showPlace: boolean;
   plan?: string;
   apart: boolean;
+  /** Это письмо открыто рядом со списком. */
+  open?: boolean;
   /** Выбор писем: выбрано ли, переключить; пока что-то выбрано, нажатие на строку выбирает, а не открывает. */
   selected?: boolean;
   selecting?: boolean;
   onSelect?: () => void;
 };
 
-function Row({ r, onOpen, showPlace, plan, apart, selected, selecting, onSelect }: RowProps) {
+function Row({ r, onOpen, showPlace, plan, apart, open, selected, selecting, onSelect }: RowProps) {
   // Долгое нажатие на телефоне — выбрать письмо (и начать выбор). Android на долгое нажатие присылает ещё и
   // contextmenu: выбор — один раз, что бы ни пришло первым. Правая кнопка мыши — тоже выбор.
   const timer = useRef<number | null>(null);
@@ -113,8 +121,9 @@ function Row({ r, onOpen, showPlace, plan, apart, selected, selecting, onSelect 
   return (
     <button
       type="button"
-      className={`mail-row${r.flags.seen ? '' : ' unread'}${onSelect ? ' checkable' : ''}${selected ? ' selected' : ''}${selecting ? ' selecting' : ''}`}
+      className={`mail-row${r.flags.seen ? '' : ' unread'}${onSelect ? ' checkable' : ''}${selected ? ' selected' : ''}${selecting ? ' selecting' : ''}${open ? ' open' : ''}`}
       aria-pressed={selecting ? !!selected : undefined}
+      aria-current={open ? 'true' : undefined}
       data-id={r.id}
       onClick={() => {
         if (pressed.current) return void (pressed.current = false);
@@ -185,7 +194,7 @@ function Row({ r, onOpen, showPlace, plan, apart, selected, selecting, onSelect 
 }
 
 /** Папка: заголовок, под ним поиск по почте с фильтрами, ниже письма всех ящиков, новые сверху. */
-export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast }: Props) {
+export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast, openId, changed, onActed }: Props) {
   const f = box ? { ...folder('inbox'), role: '', label: box.title, icon: box.title === 'Отложенные' ? 'clock' : 'folder', nothing: 'В этой папке писем нет.' } : folder(id);
   const [plans, setPlans] = useState<Plans | null>(null);
   const [query, setQuery] = useState('');
@@ -280,6 +289,45 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, q, filters, accounts, synced, mailRev, apart, reload]);
 
+  // Письмо рядом со списком прочитали, отметили или убрали: перечитать столько писем, сколько уже показано
+  // (страницами), — список не сворачивается к первой странице и не прыгает.
+  const lastChanged = useRef(changed);
+  useEffect(() => {
+    if (changed === lastChanged.current) return;
+    lastChanged.current = changed;
+    if (!accounts) return;
+    let live = true;
+    (async () => {
+      const want = Math.max(shown.current, PAGE);
+      let all: MessageRow[] = [];
+      let before: [number, number] | null = null;
+      let full = false;
+      do {
+        const p = await api.messages(place, q, before, filter);
+        all = all.concat(p.rows);
+        full = p.rows.length === PAGE;
+        const last = p.rows[p.rows.length - 1];
+        before = last ? [last.date, last.id] : null;
+      } while (full && all.length < want);
+      if (!live) return;
+      setRows(all);
+      setMore(full);
+    })().catch((e) => live && toast(message(e)));
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [changed]);
+
+  // Вернулись к списку (после ответа), а письмо открыто рядом, — его строка на виду.
+  const placed = useRef(false);
+  useEffect(() => {
+    if (placed.current || !rows) return;
+    placed.current = true;
+    if (openId != null) document.querySelector(`.mail-row[data-id="${openId}"]`)?.scrollIntoView({ block: 'nearest' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows]);
+
   const loadMore = () => {
     const last = rows?.[rows.length - 1];
     if (!last) return;
@@ -333,6 +381,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
         setMovingSel(false);
         shown.current = 0;
         setReload((x) => x + 1);
+        onActed?.(ids, action);
       })
       .catch((e) => toast(message(e)))
       .finally(() => setActing(false));
@@ -346,35 +395,40 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
         toast(n ? `Прочитано: ${letters(n)}` : 'Непрочитанных нет');
         shown.current = 0;
         setReload((x) => x + 1);
+        onActed?.([], 'read');
       },
       (e) => toast(message(e)),
     );
   // Клавиши списка на компьютере: ходить по письмам, открыть, выбрать и действия — с выбранными, а если ничего
-  // не выбрано — с письмом, на котором стоят. После действия фокус остаётся на том же месте списка.
+  // не выбрано — с письмом, на котором стоят (рядом со списком — иначе с открытым письмом). После действия фокус
+  // остаётся на том же месте списка.
   const refocus = useRef<number | null>(null);
   const rowEls = () => [...document.querySelectorAll<HTMLElement>('.mail-row[data-id]')];
   const current = () => (document.activeElement as HTMLElement | null)?.closest<HTMLElement>('.mail-row[data-id]') ?? null;
+  const opened = () => (openId != null ? document.querySelector<HTMLElement>('.mail-row.open[data-id]') : null);
   const step = (delta: number) => {
     const all = rowEls();
     if (!all.length) return false;
-    const at = all.indexOf(current() as HTMLElement);
+    const at = all.indexOf((current() ?? opened()) as HTMLElement);
     const next = at < 0 ? (delta > 0 ? 0 : all.length - 1) : Math.min(all.length - 1, Math.max(0, at + delta));
     all[next].focus();
     all[next].scrollIntoView({ block: 'nearest' });
   };
   const targets = () => {
     if (selected.length) return selected;
-    const el = current();
+    const el = current() ?? opened();
     if (!el) return [];
     refocus.current = rowEls().indexOf(el);
     return [Number(el.dataset.id)];
   };
   const keyAct = (action: LetterAction, done: (n: number) => string) => doActOn(targets(), action, done);
+  // Стрелки, пока фокус в письме рядом со списком, листают письмо; J и K ходят по списку всегда.
+  const inPane = () => !!(document.activeElement as HTMLElement | null)?.closest('.split-letter');
   useKeys(
     {
-      ArrowDown: () => step(1),
+      ArrowDown: () => (inPane() ? false : step(1)),
       KeyJ: () => step(1),
-      ArrowUp: () => step(-1),
+      ArrowUp: () => (inPane() ? false : step(-1)),
       KeyK: () => step(-1),
       KeyO: () => void current()?.click(),
       KeyX: () => {
@@ -610,6 +664,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
                 showPlace={filters.everywhere || (id === 'inbox' && apart && searching && !!r.list)}
                 plan={planOf(r)}
                 apart={apart}
+                open={openId === r.id}
                 selected={selected.includes(r.id)}
                 selecting={selected.length > 0}
                 onSelect={() => toggleSel(r.id)}
@@ -675,7 +730,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
               {server.rows.length > 0 && (
                 <div className="mail-list">
                   {server.rows.map((r) => (
-                    <Row key={r.id} r={r} showPlace apart={apart} onOpen={() => onOpen(r, r.role)} />
+                    <Row key={r.id} r={r} showPlace apart={apart} open={openId === r.id} onOpen={() => onOpen(r, r.role)} />
                   ))}
                 </div>
               )}
