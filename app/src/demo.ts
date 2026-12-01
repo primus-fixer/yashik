@@ -148,6 +148,21 @@ const ownerOf = (i: number) => (SECOND.has(i) && accounts[1] ? accounts[1] : acc
 let demoFolders: { account: string; name: string; title: string }[] = [];
 /** Ящики, у которых в демо выключены уведомления. */
 const demoMuted = new Set<string>();
+/** Картинка демо (коробка) — внутри письма, без сети. */
+const DEMO_BOX = `data:image/svg+xml;base64,${btoa('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect width="160" height="100" rx="10" fill="#ffe2b8"/><rect x="45" y="22" width="70" height="56" rx="4" fill="#c97b2a"/><rect x="45" y="22" width="70" height="14" fill="#a8621c"/><rect x="74" y="22" width="12" height="56" fill="#f3c27a"/></svg>')}`;
+/** Письмо с оформлением (светлое): серый фон, белая карточка, цветная шапка и кнопка, картинка. */
+const DEMO_DESIGNED = `<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#eef1f6"><tr><td align="center" style="padding:20px 12px">
+<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#ffffff" style="max-width:520px;border-radius:12px">
+<tr><td bgcolor="#2b5fd9" style="padding:18px 24px;color:#ffffff;font-size:20px;font-weight:bold;border-radius:12px 12px 0 0">Пункт выдачи</td></tr>
+<tr><td style="padding:24px;color:#1b1f24"><p style="margin:0 0 6px;font-size:20px;font-weight:bold">Заказ доставлен</p><p style="margin:0 0 16px;color:#5f6773">Заберите его до 5 декабря: пункт работает с 9 до 21.</p>
+<img src="${DEMO_BOX}" width="160" height="100" alt="Коробка">
+<p style="margin:18px 0 0"><a href="https://example.com" style="display:inline-block;background:#e8304f;color:#ffffff;padding:10px 18px;border-radius:8px;text-decoration:none">Где мой заказ</a></p></td></tr>
+</table></td></tr></table>`;
+/** Письмо, оформленное тёмным: в тёмной теме его не перекрашивать. */
+const DEMO_DARK = `<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#101418"><tr><td style="padding:28px 24px;color:#f2f4f6">
+<p style="margin:0 0 8px;font-size:22px;font-weight:bold">Скидки недели</p><p style="margin:0 0 16px;color:#aab3bd">Только до воскресенья — смартфоны, ноутбуки и наушники.</p>
+<img src="${DEMO_BOX}" width="160" height="100" alt="">
+<p style="margin:16px 0 0"><a href="https://example.com" style="color:#7cc4ff">Смотреть подборку</a></p></td></tr></table>`;
 /** Опечатки демо и варианты исправления. */
 const DEMO_TYPOS: Record<string, string[]> = {
   превет: ['привет', 'прервет', 'ревет'],
@@ -372,7 +387,11 @@ export const demo: Api = {
     const html =
       id === 1
         ? `<p>Добрый день!</p><p>Во вложении — <b>отчёт за ноябрь</b>. Итоги — в таблице:</p><table border="1" cellpadding="6"><tr><td>Выручка</td><td>1,2 млн</td></tr></table>${images ? '<img src="https://placehold.co/240x60/png" alt="">' : ''}<p>С уважением,<br>Андрей</p>`
-        : null;
+        : id === 7
+          ? DEMO_DESIGNED
+          : id === 2
+            ? DEMO_DARK
+            : null;
     const letter: LetterView = {
       id,
       account: accounts[0]?.email ?? '',
