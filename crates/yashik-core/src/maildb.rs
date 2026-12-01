@@ -1055,9 +1055,20 @@ pub fn usage(db: &Connection) -> Result<Usage> {
         [],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
     )?;
-    let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    Ok(Usage { letters: letters as u64, bodies: bodies as u64, body_bytes: body_bytes as u64, db_bytes: (pages * page) as u64 })
+    let pages: i64 = db.query_row("PRAGMA page_count", [], |r| number(r.get_ref(0)?))?;
+    // У зашифрованной базы SQLCipher отвечает на `page_size` своим `cipher_page_size` — текстом.
+    let page: i64 = db.query_row("PRAGMA page_size", [], |r| number(r.get_ref(0)?))?;
+    Ok(Usage { letters: letters as u64, bodies: bodies as u64, body_bytes: body_bytes as u64, db_bytes: (pages.max(0) * page.max(0)) as u64 })
+}
+
+/// Число из ответа PRAGMA: целым или текстом.
+fn number(v: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<i64> {
+    use rusqlite::types::{FromSqlError, ValueRef};
+    match v {
+        ValueRef::Integer(n) => Ok(n),
+        ValueRef::Text(t) => std::str::from_utf8(t).ok().and_then(|s| s.trim().parse().ok()).ok_or_else(|| FromSqlError::InvalidType.into()),
+        _ => Err(FromSqlError::InvalidType.into()),
+    }
 }
 
 /// Подсказка адреса: имя и адрес.
@@ -1107,6 +1118,19 @@ pub fn contacts(db: &Connection, prefix: &str, limit: u32) -> Result<Vec<Contact
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Размер зашифрованной базы: SQLCipher отвечает на `PRAGMA page_size` текстом (`cipher_page_size`).
+    #[test]
+    fn usage_of_an_encrypted_base() {
+        let dir = std::env::temp_dir().join(format!("yashik-usage-{}", crate::new_id().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::open(&dir.join("yashik.db"), &[7u8; 32], "aaaa").unwrap();
+        let u = usage(st.conn()).unwrap();
+        assert_eq!((u.letters, u.bodies, u.body_bytes), (0, 0, 0));
+        assert!(u.db_bytes >= 4096, "{}", u.db_bytes);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
