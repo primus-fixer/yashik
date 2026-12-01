@@ -109,6 +109,35 @@ pub(crate) async fn timed<T, E>(server: &Server, step: impl Future<Output = Resu
     }
 }
 
+/// Связь оборвалась или сервер сам закрыл соединение (BYE) — что сказать человеку; `None` — другая ошибка
+/// (сервер ответил отказом, непонятный ответ). Такой обрыв стоит повторить новым соединением: у Яндекса это
+/// «problems with connection», когда соединений с ящиком слишком много.
+pub(crate) fn dropped(e: &async_imap::error::Error) -> Option<String> {
+    match e {
+        async_imap::error::Error::ConnectionLost => Some("связь с сервером оборвалась".into()),
+        async_imap::error::Error::Io(io) => {
+            let text = io.to_string();
+            // async-imap пишет BYE так: «status: Bye, outcome: Outcome { code: …, information: Some("…") }».
+            if text.contains("status: Bye") {
+                let why = text.split("information: Some(\"").nth(1).and_then(|r| r.split("\")").next()).map(str::trim).filter(|w| !w.is_empty());
+                Some(why.map_or("сервер закрыл соединение".into(), |w| format!("сервер закрыл соединение («{w}»)")))
+            } else {
+                Some(format!("связь с сервером оборвалась ({text})"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Ошибка шага в папке: обрыв связи — [`Error::Network`] (повторить новым соединением), остальное —
+/// [`Error::Other`]; `what` — что не получилось.
+pub(crate) fn step_failed(server: &Server, what: String) -> impl FnOnce(async_imap::error::Error) -> Error + '_ {
+    move |e| match dropped(&e) {
+        Some(why) => Error::Network(format!("{}: {why} — {what}", server.host)),
+        None => Error::Other(format!("{}: {what} ({e})", server.host)),
+    }
+}
+
 /// Соединение с проверкой сертификата.
 pub(crate) async fn connect(server: &Server, roots: Arc<rustls::RootCertStore>) -> Result<Client<TlsStream<TcpStream>>, Error> {
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -154,12 +183,7 @@ pub(crate) async fn login<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(mut 
 
 /// Все папки: сначала «Входящие», «Отправленные», «Черновики», «Спам», «Корзина», потом остальные по алфавиту.
 pub(crate) async fn list_folders<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(session: &mut Session<S>, server: &Server) -> Result<Vec<Folder>, Error> {
-    let names = timed(
-        server,
-        async { session.list(Some(""), Some("*")).await?.try_collect::<Vec<_>>().await },
-        |e| Error::Other(format!("{} не отдал список папок: {e}", server.host)),
-    )
-    .await?;
+    let names = timed(server, async { session.list(Some(""), Some("*")).await?.try_collect::<Vec<_>>().await }, step_failed(server, "список папок не загрузился".into())).await?;
     let mut out: Vec<Folder> = names.iter().map(|n| folder(n.name(), n.delimiter(), n.attributes())).collect();
     out.sort_by(|a, b| a.role.cmp(&b.role).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
     Ok(out)
@@ -284,6 +308,19 @@ pub(crate) mod tests {
         assert_eq!(decode_utf7("INBOX"), "INBOX");
         assert_eq!(decode_utf7("&broken"), "&broken");
         assert_eq!(decode_utf7("&%%%-x"), "&%%%-x");
+    }
+
+    #[test]
+    fn dropped_connection_in_words() {
+        let bye = async_imap::error::Error::Io(std::io::Error::other("status: Bye, outcome: Outcome { code: None, information: Some(\"problems with connection\") }"));
+        assert_eq!(dropped(&bye).as_deref(), Some("сервер закрыл соединение («problems with connection»)"));
+        assert_eq!(dropped(&async_imap::error::Error::ConnectionLost).as_deref(), Some("связь с сервером оборвалась"));
+        assert_eq!(dropped(&async_imap::error::Error::No("[NONEXISTENT] нет такой папки".into())), None);
+        let server = Server::new("imap.yandex.ru", 993);
+        match step_failed(&server, "папка «Входящие» не открылась".into())(bye) {
+            Error::Network(text) => assert_eq!(text, "imap.yandex.ru: сервер закрыл соединение («problems with connection») — папка «Входящие» не открылась"),
+            other => panic!("обрыв — это Network: {other:?}"),
+        }
     }
 
     #[test]

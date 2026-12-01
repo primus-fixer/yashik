@@ -20,7 +20,7 @@ use std::time::Duration;
 use tauri::async_runtime::{self, JoinHandle};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use yashik_core::account::{self, Account};
-use yashik_core::idle::Watch;
+use yashik_core::idle::{Event, Watch};
 use yashik_core::{mailsync, Store};
 
 /// Проверка всех ящиков при ожидании — раз в 15 минут.
@@ -133,11 +133,14 @@ async fn watch(account: Account, wake: UnboundedSender<Option<String>>) {
     let id = account::id_of(&account.email);
     let mut pause = Duration::from_secs(30);
     loop {
+        // Будит проверку только новое или удалённое письмо (отметки — нет, см. `yashik_core::idle`).
         let changed = {
             let wake = wake.clone();
             let id = id.clone();
-            move || {
-                let _ = wake.send(Some(id.clone()));
+            move |e: Event| {
+                if e == Event::Changed {
+                    let _ = wake.send(Some(id.clone()));
+                }
             }
         };
         match yashik_core::idle::watch(&account, &changed).await {
