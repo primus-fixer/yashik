@@ -80,16 +80,21 @@ body{padding:16px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0
 
 type Mode = 'reply' | 'all' | 'forward';
 
-/** Верх письма: поверх списка — «Назад», рядом со списком — «Закрыть письмо»; справа — кнопки письма. */
+/**
+ * Верх письма: поверх списка — «Назад» слева и кнопки письма справа; рядом со списком — кнопки письма
+ * и за ними, в правом верхнем углу, «Закрыть письмо».
+ */
 function Top({ pane, onBack, right }: { pane?: boolean; onBack: () => void; right?: ReactNode }) {
   if (!pane) return <Header title="" onBack={onBack} right={right} />;
   return (
-    <div className={'topbar' + (right ? ' with-right' : '')}>
-      <button type="button" className="icon-btn" aria-label="Закрыть письмо" onClick={onBack}>
-        <Icon name="x" size={22} stroke={2} />
-      </button>
+    <div className="topbar pane-top">
       <span />
-      {right ?? <span />}
+      <span className="topbar-tools">
+        {right}
+        <button type="button" className="icon-btn pane-close" aria-label="Закрыть письмо" onClick={onBack}>
+          <Icon name="x" size={22} stroke={2} />
+        </button>
+      </span>
     </div>
   );
 }
