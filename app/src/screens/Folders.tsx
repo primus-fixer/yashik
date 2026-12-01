@@ -1,15 +1,22 @@
 import { useEffect, useState } from 'react';
-import { api, type BoxFolder } from '../api';
+import { api, type AccountView, type BoxFolder } from '../api';
 import { shownFolders, type FolderId } from '../folders';
 import { Icon } from '../ui';
+import { ScopeList } from './Boxes';
 
 type Props = {
   wide: boolean;
-  /** Сколько ящиков подключено. */
-  accounts: number;
+  /** Подключённые ящики и их значки. */
+  boxes: AccountView[];
+  avatars: Record<string, string | null>;
+  /** Какой ящик показан; null — все вместе. */
+  scope: string | null;
+  onScope: (id: string | null) => void;
   synced: number;
   /** С каждой загрузкой писем — перечитать счётчики. */
   mailRev: number;
+  /** Создали папку — перечитать список. */
+  rev: number;
   /** Рассылки отдельно — у них своя папка. */
   apart: boolean;
   /** Непрочитанные по общим папкам. */
@@ -17,23 +24,35 @@ type Props = {
   onOpen: (id: FolderId) => void;
   /** Своя папка ящика: адрес ящика (номер), имя на сервере, название. */
   onOpenBox: (account: string, folder: string, title: string) => void;
+  /** «Новая папка». */
+  onNew: () => void;
 };
 
-/** Папки. На телефоне сверху — общие папки, кроме «Входящих» (они на нижней панели); на компьютере
- * общие папки в меню слева. Ниже — свои папки каждого ящика, в том числе «Отложенные». */
-export default function Folders({ wide, accounts, synced, mailRev, apart, unread, onOpen, onOpenBox }: Props) {
+/** Папки. На телефоне сверху — какой ящик показать (если их несколько) и общие папки, кроме «Входящих» (они на
+ * нижней панели); на компьютере всё это в меню слева. Ниже — свои папки каждого ящика, в том числе «Отложенные». */
+export default function Folders({ wide, boxes: accounts, avatars, scope, onScope, synced, mailRev, rev, apart, unread, onOpen, onOpenBox, onNew }: Props) {
   const [boxes, setBoxes] = useState<BoxFolder[] | null>(null);
 
   useEffect(() => {
-    if (!accounts) return setBoxes([]);
+    if (!accounts.length) {
+      setBoxes([]);
+      return;
+    }
     api.boxFolders().then(setBoxes, () => setBoxes([]));
-  }, [accounts, synced, mailRev]);
+  }, [accounts.length, synced, mailRev, rev]);
 
-  // По ящикам: у каждого — свои папки; если ящик один, его адрес не нужен.
-  const emails = [...new Set((boxes ?? []).map((b) => b.email))];
+  // По ящикам: у каждого — свои папки; если ящик один (или показан один), его адрес не нужен.
+  const shown = (boxes ?? []).filter((b) => !scope || b.account === scope);
+  const emails = [...new Set(shown.map((b) => b.email))];
   return (
     <div className="stack">
       <h1 className="screen-title">Папки</h1>
+      {!wide && accounts.length > 1 && (
+        <section className="stack-s">
+          <h2 className="sec">Ящики</h2>
+          <ScopeList accounts={accounts} avatars={avatars} scope={scope} onScope={onScope} />
+        </section>
+      )}
       {!wide && (
         <nav className="folder-list" aria-label="Общие папки">
           {shownFolders(apart)
@@ -53,13 +72,13 @@ export default function Folders({ wide, accounts, synced, mailRev, apart, unread
       )}
       <section className="stack-s">
         <h2 className="sec">Папки ящиков</h2>
-        {!accounts && <p className="muted">Появятся, когда подключите ящик: у каждого ящика — свои.</p>}
-        {accounts > 0 && boxes?.length === 0 && <p className="muted">Своих папок у ящиков нет — они появятся после проверки почты, если они есть на сервере.</p>}
+        {!accounts.length && <p className="muted">Появятся, когда подключите ящик: у каждого ящика — свои.</p>}
+        {accounts.length > 0 && boxes !== null && shown.length === 0 && <p className="muted">Своих папок у ящика нет — создайте первую или они появятся после проверки почты, если они есть на сервере.</p>}
         {emails.map((email) => (
           <div key={email} className="stack-s">
             {emails.length > 1 && <p className="small muted">{email}</p>}
             <nav className="folder-list" aria-label={`Папки ${email}`}>
-              {(boxes ?? [])
+              {shown
                 .filter((b) => b.email === email)
                 .map((b) => (
                   <button key={b.name} type="button" className="folder-row" onClick={() => onOpenBox(b.account, b.name, b.title)}>
@@ -71,6 +90,13 @@ export default function Folders({ wide, accounts, synced, mailRev, apart, unread
             </nav>
           </div>
         ))}
+        {accounts.length > 0 && (
+          <div className="key-actions">
+            <button type="button" className="btn line small" onClick={onNew}>
+              <Icon name="plus" size={18} stroke={2} /> Новая папка
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );

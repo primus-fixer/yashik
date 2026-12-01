@@ -130,6 +130,9 @@ pub fn account_remove(state: State<'_, AppState>, mail: State<'_, Mail>, id: Str
     let mut st = state.store()?;
     st.delete(account::KIND, &id).map_err(err)?;
     maildb::forget_account(st.conn_mut(), &id).map_err(err)?;
+    // Настройки ящика на этом устройстве и его значок — тоже: подключат снова — всё как у нового.
+    crate::background::forget_box(&st, &id);
+    let _ = st.set_meta(&format!("avatar:{id}"), "");
     mail.accounts_changed();
     Ok(())
 }
@@ -542,6 +545,10 @@ pub async fn messages_server(state: State<'_, AppState>, place: Where, query: St
                 continue;
             }
         }
+        // Переключатель ящиков: показан один ящик — искать только в нём.
+        if filter.account.as_ref().is_some_and(|only| *only != account::id_of(&a.email)) {
+            continue;
+        }
         match mailsync::search_server(&store, a, &place, filter.everywhere, &query).await {
             Ok(found) => ids.extend(found),
             Err(e) => failed.push((a.email.clone(), e.to_string())),
@@ -569,11 +576,48 @@ pub fn box_folders(state: State<'_, AppState>) -> Res<Vec<BoxView>> {
 }
 
 /// Непрочитанные по общим папкам — для меню. Рассылки отдельно — у «Входящих» без них, у «Рассылок» свои.
+/// `account` — показан один ящик (переключатель ящиков): только его письма.
 #[tauri::command]
-pub fn unread(state: State<'_, AppState>) -> Res<HashMap<String, u32>> {
+pub fn unread(state: State<'_, AppState>, account: Option<String>) -> Res<HashMap<String, u32>> {
     let apart = lists_apart(&state);
     let st = state.store()?;
-    Ok(maildb::unread(st.conn(), apart).map_err(err)?.into_iter().collect())
+    Ok(maildb::unread_of(st.conn(), apart, account.as_deref()).map_err(err)?.into_iter().collect())
+}
+
+/// Новая своя папка ящика — на сервере (нужна связь) и сразу в списке папок. Возвращает её имя на сервере.
+#[tauri::command]
+pub async fn folder_create(state: State<'_, AppState>, account: String, title: String) -> Res<String> {
+    let a = state.store()?.list::<Account>(account::KIND).map_err(err)?.into_iter().find(|a| account::id_of(&a.email) == account).ok_or("Этот ящик уже отключён")?;
+    mailsync::create_folder(&state.store, &a, &title).await.map_err(|e| e.to_string())
+}
+
+/// Сколько хранится значок ящика: снимок профиля иногда меняют.
+const AVATAR_DAYS: i64 = 7;
+
+/// Значок ящика — снимок профиля, если служба отдаёт его по адресу без входа (Mail.ru); у остальных — `None`,
+/// экран рисует букву. Снимок запоминается на устройстве на неделю; не загрузился — остаётся прежний.
+#[tauri::command]
+pub async fn account_avatar(state: State<'_, AppState>, id: String) -> Res<Option<String>> {
+    if yashik_core::avatar::url(&id).is_none() {
+        return Ok(None);
+    }
+    let key = format!("avatar:{id}");
+    let cached = state.store()?.meta(&key).map_err(err)?;
+    let kept = cached.as_deref().and_then(|v| v.split_once('|')).map(|(at, data)| (at.parse::<i64>().unwrap_or(0), data.to_string()));
+    let now = mailsync::now();
+    if let Some((at, data)) = &kept {
+        if now - at < AVATAR_DAYS * 86_400 {
+            return Ok((!data.is_empty()).then(|| data.clone()));
+        }
+    }
+    let email = id.clone();
+    match tokio::task::spawn_blocking(move || yashik_core::avatar::fetch(&email)).await.ok().flatten() {
+        Some(data) => {
+            state.store()?.set_meta(&key, &format!("{now}|{data}")).map_err(err)?;
+            Ok(Some(data))
+        }
+        None => Ok(kept.map(|(_, data)| data).filter(|d| !d.is_empty())),
+    }
 }
 
 /// Настройка «Рассылки отдельно» — у каждого устройства своя.

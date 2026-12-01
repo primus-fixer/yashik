@@ -141,11 +141,18 @@ const demoJob = (i: number, role: string) => {
 };
 /** Важные письма демо (номера строк SAMPLE с 1) — их отмечают действия с несколькими письмами. */
 const flaggedIds = new Set<number>();
+/** Письма второго ящика демо (номера строк SAMPLE с 0), когда подключено два ящика и больше. */
+const SECOND = new Set([2, 5, 8]);
+const ownerOf = (i: number) => (SECOND.has(i) && accounts[1] ? accounts[1] : accounts[0]);
+/** Свои папки демо, созданные «Новой папкой»: ящик, имя, название. */
+let demoFolders: { account: string; name: string; title: string }[] = [];
+/** Ящики, у которых в демо выключены уведомления. */
+const demoMuted = new Set<string>();
 const sample = (): MessageRow[] =>
   accounts.length
     ? SAMPLE.map(([role, who, subject, hours, seen, attachments, snippet, count, list], i) => ({
         id: i + 1,
-        account: accounts[0].id,
+        account: ownerOf(i).id,
         folder: role,
         uid: i + 1,
         date: Math.floor(Date.now() / 1000 - hours * 3600),
@@ -299,7 +306,8 @@ export const demo: Api = {
         (!f.flagged || r.flags.flagged) &&
         (!f.attachments || r.attachments) &&
         (!f.since || r.date >= f.since) &&
-        (f.lists == null || (r.list !== null) === f.lists),
+        (f.lists == null || (r.list !== null) === f.lists) &&
+        (!f.account || r.account === f.account),
     );
     return { rows, switched: null };
   },
@@ -309,10 +317,10 @@ export const demo: Api = {
     const old: MessageRow = { id: 900, account: accounts[0].id, folder: 'inbox', uid: 900, date: Math.floor(Date.now() / 1000 - 400 * 86400), who: 'Андрей Щукин', subject: 'Отчёт за третий квартал 2025', flags: { seen: true, flagged: false, answered: false }, attachments: true, snippet: '', count: 1, role: 'inbox', place: 'inbox', message_id: 'demo-900@example.com', list: null, encrypted: false };
     return { rows: [old], failed: [] };
   },
-  unread: async () => {
+  unread: async (account) => {
     const out: Record<string, number> = listsApart ? { newsletters: 0 } : {};
     for (const r of sample()) {
-      if (r.flags.seen) continue;
+      if (r.flags.seen || (account && r.account !== account)) continue;
       const key = listsApart && r.folder === 'inbox' && r.list ? 'newsletters' : r.folder;
       out[key] = (out[key] ?? 0) + 1;
     }
@@ -337,7 +345,7 @@ export const demo: Api = {
     const earlier = EARLIER.map((e) => ({ id: e.id, account: accounts[0]?.email ?? '', role: e.role, date: Math.floor(Date.now() / 1000 - e.hours * 3600), from: { name: e.who, addr: e.addr }, recipients: e.role === 'sent' ? 'Андрей Щукин' : 'Вы', subject: e.subject, flags: { seen: true, flagged: false, answered: false }, attachments: false, snippet: e.text }));
     return [...earlier, of(r)];
   },
-  letterOpen: async (id, images) => {
+  letterOpen: async (id, asked, auto) => {
     const e = EARLIER.find((x) => x.id === id);
     const r =
       sample().find((x) => x.id === id) ??
@@ -345,6 +353,8 @@ export const demo: Api = {
     if (!r) throw 'Письма нет';
     // Открытое письмо прочитано — и в списке тоже.
     if (SAMPLE[id - 1]) SAMPLE[id - 1][4] = true;
+    // Картинки: попросили — или по настройке сразу, кроме «Спама».
+    const images = asked || (!!auto && r.folder !== 'junk');
     const html =
       id === 1
         ? `<p>Добрый день!</p><p>Во вложении — <b>отчёт за ноябрь</b>. Итоги — в таблице:</p><table border="1" cellpadding="6"><tr><td>Выручка</td><td>1,2 млн</td></tr></table>${images ? '<img src="https://placehold.co/240x60/png" alt="">' : ''}<p>С уважением,<br>Андрей</p>`
@@ -460,8 +470,30 @@ export const demo: Api = {
       ? [
           { email: accounts[0].email, account: accounts[0].id, name: 'Work', title: 'Работа', role: 'other', total: 12, unread: 2 },
           { email: accounts[0].email, account: accounts[0].id, name: '&BB4EQgQ7BD4ENgQ1BD0EPQRLBDU-', title: 'Отложенные', role: 'other', total: snoozes.length, unread: 0 },
-        ]
+          ...(accounts[1] ? [{ email: accounts[1].email, account: accounts[1].id, name: 'Projects', title: 'Проекты', role: 'other', total: 4, unread: 0 }] : []),
+          ...demoFolders
+            .filter((f) => accounts.some((a) => a.id === f.account))
+            .map((f) => ({ email: accounts.find((a) => a.id === f.account)?.email ?? f.account, account: f.account, name: f.name, title: f.title, role: 'other', total: 0, unread: 0 })),
+        ].sort((a, b) => a.account.localeCompare(b.account) || a.title.localeCompare(b.title, 'ru'))
       : [],
+  folderCreate: async (account, title) => {
+    const t = title.trim();
+    if (!t) throw 'Впишите название папки.';
+    if (t.includes('/')) throw 'Знак «/» в названии папки нельзя: им сервер отделяет вложенные папки.';
+    const taken = ['работа', 'отложенные', 'проекты', ...demoFolders.filter((f) => f.account === account).map((f) => f.title.toLowerCase())];
+    if (taken.includes(t.toLowerCase())) throw `Папка «${t}» уже есть.`;
+    const name = `demo-${demoFolders.length + 1}`;
+    demoFolders = [...demoFolders, { account, name, title: t }];
+    return name;
+  },
+  // В демо снимков профиля нет — значки-буквы.
+  accountAvatar: async () => null,
+  boxSettings: async (account) => ({ notify: !demoMuted.has(account) }),
+  boxSettingsSet: async (account, notify) => {
+    if (notify) demoMuted.delete(account);
+    else demoMuted.add(account);
+    return { notify };
+  },
   letterLink: async () => undefined,
   claudeLog: async () => [],
   claudeLogClear: async () => undefined,
@@ -564,9 +596,11 @@ export const demo: Api = {
     }
     return n;
   },
-  folderReadAll: async (place) => {
+  folderReadAll: async (place, _lists, account) => {
     let n = 0;
-    for (const row of SAMPLE) if (place.kind === 'role' && row[0] === place.role && !row[4]) (row[4] = true), n++;
+    SAMPLE.forEach((row, i) => {
+      if (place.kind === 'role' && row[0] === place.role && !row[4] && (!account || ownerOf(i).id === account)) (row[4] = true), n++;
+    });
     return n;
   },
   moveTargets: async () => [
@@ -599,8 +633,8 @@ export const demo: Api = {
     if (flag === 'flagged') void (on ? flaggedIds.add(id) : flaggedIds.delete(id));
     return { seen: true, flagged: flaggedIds.has(id), answered: false };
   },
-  composeNew: async () => {
-    const d = blank();
+  composeNew: async (account) => {
+    const d = { ...blank(), account: (account && accounts.find((a) => a.id === account)?.id) || accounts[0]?.id || '' };
     const sig = demoSignatures[d.account] ?? '';
     return { ...d, body: sig.trim() ? `\n\n-- \n${sig.trimEnd()}` : '' };
   },

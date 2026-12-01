@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { SCHEMES, type ThemeMode } from '@primus-fixer/kit/ui';
+import { SCHEMES, store, type ThemeMode } from '@primus-fixer/kit/ui';
 import type { Nav, Reading } from '../App';
 import { api, inApp, isMobileApp, message, type About } from '../api';
 import Keys from './Keys';
+import { IMAGES_KEY, picturesMode, type Pictures } from './Letter';
 import { Cut, Icon, NAME, Seg } from '../ui';
 import AccountsSection from './Accounts';
 import CloudSection from './Cloud';
@@ -59,6 +60,12 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
   }, []);
 
   const [keys, setKeys] = useState(false);
+  // Картинки из интернета в письмах — настройка устройства.
+  const [pictures, setPicturesState] = useState<Pictures>(picturesMode);
+  const setPictures = (p: Pictures) => {
+    store(IMAGES_KEY, p);
+    setPicturesState(p);
+  };
 
   return (
     <div className="stack settings">
@@ -125,6 +132,25 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
             </p>
           </div>
         )}
+        <div className="stack-s">
+          <p className="small">Картинки из интернета в письмах</p>
+          <Seg
+            cols
+            small
+            label="Картинки из интернета в письмах"
+            value={pictures}
+            options={[
+              ['auto', 'Показывать сразу'],
+              ['button', 'Только по кнопке'],
+            ]}
+            onChange={setPictures}
+          />
+          <p className="small muted">
+            {pictures === 'auto'
+              ? 'По картинкам отправитель узнаёт, что письмо открыли. В «Спаме» они всё равно — только по кнопке «Показать картинки».'
+              : 'По картинкам отправитель узнаёт, что письмо открыли: они загрузятся, только когда нажмёте «Показать картинки» в письме.'}
+          </p>
+        </div>
         {!isMobileApp && (
           <button type="button" className="link-btn" onClick={() => setKeys(true)}>
             <Icon name="keyboard" size={18} /> Клавиши — что можно делать с клавиатуры

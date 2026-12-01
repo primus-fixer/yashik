@@ -17,6 +17,9 @@ export type Provider = 'yandex' | 'gmail' | 'mailru' | 'other';
 /** Подключённый ящик (без пароля). */
 export type AccountView = { id: string; email: string; name: string; provider: Provider; title: string; imap: string };
 
+/** Настройки ящика на этом устройстве: уведомлять ли о его новых письмах. */
+export type BoxSettings = { notify: boolean };
+
 /** Новый ящик: для «другой» почты — ещё серверы IMAP и SMTP. */
 export type NewAccount = { email: string; password: string; name: string; provider: Provider; imap: string; smtp: string };
 
@@ -101,7 +104,8 @@ export type BoxFolder = { email: string; account: string; name: string; title: s
 
 /** Фильтры списка и поиска: везде (кроме «Спама» и «Корзины»), непрочитанные, важные, с вложениями, новее since. */
 /** lists: true — только рассылки, false — без них, null — все. */
-export type Filter = { everywhere?: boolean; unread?: boolean; flagged?: boolean; attachments?: boolean; since?: number | null; lists?: boolean | null };
+/** account — только письма этого ящика (переключатель ящиков); null — все ящики. */
+export type Filter = { everywhere?: boolean; unread?: boolean; flagged?: boolean; attachments?: boolean; since?: number | null; lists?: boolean | null; account?: string | null };
 
 /** Найденное поиском на сервере и ящики, где искать не получилось. */
 export type ServerFound = { rows: MessageRow[]; failed: [string, string][] };
@@ -254,7 +258,15 @@ const real = {
   messages: (place: Place, query: string, before: [number, number] | null, filter?: Filter) => call<MessagePage>('messages', { place, query, before, filter }),
   /** Поиск по тексту писем на серверах — и тех, что целиком на устройстве не хранятся. */
   messagesServer: (place: Place, query: string, filter?: Filter) => call<ServerFound>('messages_server', { place, query, filter }),
-  unread: () => call<Record<string, number>>('unread'),
+  /** Непрочитанные по общим папкам; account — только этого ящика. */
+  unread: (account?: string | null) => call<Record<string, number>>('unread', { account: account ?? null }),
+  /** Новая своя папка ящика на сервере; возвращает её имя на сервере. */
+  folderCreate: (account: string, title: string) => call<string>('folder_create', { account, title }),
+  /** Значок ящика — снимок профиля, если служба его отдаёт (Mail.ru); иначе null — экран рисует букву. */
+  accountAvatar: (id: string) => call<string | null>('account_avatar', { id }),
+  /** Настройки ящика на этом устройстве: уведомления о его новых письмах. */
+  boxSettings: (account: string) => call<BoxSettings>('box_settings', { account }),
+  boxSettingsSet: (account: string, notify: boolean) => call<BoxSettings>('box_settings_set', { account, notify }),
   mailStatus: () => call<MailStatus>('mail_status'),
   storageGet: () => call<Storage>('storage_get'),
   storageSet: (keep: Keep) => call<void>('storage_set', { keep }),
@@ -265,7 +277,8 @@ const real = {
   onMail: async (listener: (st: MailStatus) => void) => (await import('@tauri-apps/api/event')).listen<MailStatus>('mail', (ev) => listener(ev.payload)),
   // Письмо: открыть, ссылки, вложения, удалить, отметки.
   threadOpen: (id: number) => call<ThreadLetter[]>('thread_open', { id }),
-  letterOpen: (id: number, images: boolean) => call<LetterView>('letter_open', { id, images }),
+  /** images — показать картинки из интернета; auto — показывать сразу (кроме «Спама»). */
+  letterOpen: (id: number, images: boolean, auto = false) => call<LetterView>('letter_open', { id, images, auto }),
   /** Отложить до until (секунды Unix); вернуть сейчас. */
   letterSnooze: (id: number, until: number) => call<void>('letter_snooze', { id, until }),
   letterUnsnooze: (account: string, messageId: string) => call<void>('letter_unsnooze', { account, messageId }),
@@ -329,7 +342,7 @@ const real = {
   lettersAct: (ids: number[], place: Place | null, action: LetterAction, folder?: string) => call<Acted>('letters_act', { ids, place, action, folder: folder ?? null }),
   /** «Отменить» удаление или перенос: сколько отменено (0 — поздно, действие ушло на сервер). */
   lettersUndo: (jobs: number[]) => call<number>('letters_undo', { jobs }),
-  folderReadAll: (place: Place, lists: boolean | null) => call<number>('folder_read_all', { place, lists }),
+  folderReadAll: (place: Place, lists: boolean | null, account?: string | null) => call<number>('folder_read_all', { place, lists, account: account ?? null }),
   moveTargets: (account: string) => call<MoveTarget[]>('move_targets', { account }),
   attachmentSave: (id: number, index: number) => call<string>('attachment_save', { id, index }),
   /** Открыть вложение программой компьютера (файлы, которые запускают программу, — нельзя). */
@@ -340,7 +353,8 @@ const real = {
   letterDelete: (id: number) => call<number[]>('letter_delete', { id }),
   letterFlag: (id: number, flag: 'seen' | 'flagged', on: boolean) => call<LetterView['flags']>('letter_flag', { id, flag, on }),
   // Новое письмо, ответ, пересылка, черновик.
-  composeNew: () => call<Draft>('compose_new'),
+  /** Новое письмо от ящика account (переключатель ящиков), без него — от первого. */
+  composeNew: (account?: string | null) => call<Draft>('compose_new', { account: account ?? null }),
   composeReply: (id: number, mode: 'reply' | 'all' | 'forward') => call<Draft>('compose_reply', { id, mode }),
   composeDraft: (id: number) => call<Draft>('compose_draft', { id }),
   /** queued — связи нет, письмо уйдёт, когда она появится. */

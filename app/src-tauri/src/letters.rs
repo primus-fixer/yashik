@@ -147,9 +147,12 @@ fn list_view(state: &AppState, s: &Stored) -> Res<Option<ListView>> {
 }
 
 /// Открыть письмо. Непрочитанное помечается прочитанным — на устройстве сразу, на сервере очередью.
+/// Картинки из интернета: `images` — их попросили показать; `auto` — по настройке они показываются сразу,
+/// кроме писем в «Спаме» (там — только по кнопке).
 #[tauri::command]
-pub async fn letter_open(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, images: bool) -> Res<LetterView> {
+pub async fn letter_open(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, images: bool, auto: Option<bool>) -> Res<LetterView> {
     let (stored, account, o) = opened_of(&state, id).await?;
+    let images = images || (auto.unwrap_or(false) && stored.role != Role::Junk);
     let mut flags = stored.flags;
     if !flags.seen {
         flags = queue::flag(state.store()?.conn(), &stored, "\\Seen", true).map_err(err)?;
@@ -378,11 +381,13 @@ pub fn letter_flag(state: State<'_, AppState>, mail: State<'_, Mail>, id: i64, f
     Ok(flags)
 }
 
-/// Новое письмо: от первого ящика (на экране его можно сменить).
+/// Новое письмо: от ящика, показанного переключателем ящиков, а без него — от первого (на экране его можно сменить).
 #[tauri::command]
-pub fn compose_new(state: State<'_, AppState>) -> Res<Draft> {
+pub fn compose_new(state: State<'_, AppState>, account: Option<String>) -> Res<Draft> {
     let st = state.store()?;
-    let first = st.list::<Account>(account::KIND).map_err(err)?.into_iter().next().ok_or("Сначала подключите ящик: Настройки → Ящики")?;
+    let all = st.list::<Account>(account::KIND).map_err(err)?;
+    let chosen = account.and_then(|id| all.iter().position(|a| account::id_of(&a.email) == id)).unwrap_or(0);
+    let first = all.into_iter().nth(chosen).ok_or("Сначала подключите ящик: Настройки → Ящики")?;
     let id = account::id_of(&first.email);
     let body = yashik_core::templates::with_signature("", &yashik_core::templates::signature(&st, &id));
     Ok(Draft { account: id, body, ..Default::default() })
@@ -827,11 +832,11 @@ pub fn letters_act(state: State<'_, AppState>, mail: State<'_, Mail>, ids: Vec<i
 
 /// Отметить прочитанными все письма места (`lists` — как у списка: только рассылки, без них или все).
 #[tauri::command]
-pub fn folder_read_all(state: State<'_, AppState>, mail: State<'_, Mail>, place: crate::mail::Where, lists: Option<bool>) -> Res<usize> {
+pub fn folder_read_all(state: State<'_, AppState>, mail: State<'_, Mail>, place: crate::mail::Where, lists: Option<bool>, account: Option<String>) -> Res<usize> {
     let st = state.store()?;
     let db = st.conn();
     let place = crate::mail::place_of(place)?;
-    let ids = maildb::unread_ids(db, &place, lists).map_err(err)?;
+    let ids = maildb::unread_ids(db, &place, lists, account.as_deref()).map_err(err)?;
     let letters: Vec<Stored> = ids.iter().filter_map(|id| maildb::stored(db, *id).ok().flatten()).collect();
     let n = queue::flag_many(db, &letters, "\\Seen", true).map_err(err)?;
     drop(st);

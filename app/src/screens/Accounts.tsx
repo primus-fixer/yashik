@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { api, message, type AccountView, type Provider } from '../api';
-import { PASSWORD_HINT, PROVIDERS, providerOf } from '../providers';
+import { api, message, type AccountView, type BoxSettings, type Provider } from '../api';
+import { ADDRESS_HINT, PASSWORD_HINT, PROVIDERS, providerOf } from '../providers';
 import { Cut, Seg } from '../ui';
+import { Avatar, useAvatars } from './Boxes';
 
 type Props = {
   /** Ящики изменились: экраны папок перечитывают список. */
@@ -26,6 +27,12 @@ export default function AccountsSection({ onChange, toast, synced }: Props) {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [synced]);
+  const avatars = useAvatars(list ?? []);
+  // Настройки каждого ящика на этом устройстве (уведомления о его письмах).
+  const [settings, setSettings] = useState<Record<string, BoxSettings>>({});
+  useEffect(() => {
+    for (const a of list ?? []) api.boxSettings(a.id).then((b) => setSettings((m) => ({ ...m, [a.id]: b })), () => undefined);
+  }, [list]);
 
   const remove = (a: AccountView) => {
     setBusy(true);
@@ -48,14 +55,15 @@ export default function AccountsSection({ onChange, toast, synced }: Props) {
         <p className="small muted">Яндекс (в том числе рабочая почта на Яндекс 360), Gmail, Mail.ru или любой ящик с IMAP — по адресу и паролю приложения. Основной пароль от почты «Ящик» не спрашивает.</p>
       )}
       {list?.map((a) => (
-        <div key={a.id} className="row">
+        <div key={a.id} className="row account-row">
+          <Avatar account={a} src={avatars[a.id]} size={32} />
           <span className="lines">
             <span className="title">{a.email}</span>
-            <span className="sub">{[a.title, a.name].filter(Boolean).join(' · ')}</span>
+            <span className="sub">{[a.title, a.name, settings[a.id]?.notify === false && 'без уведомлений'].filter(Boolean).join(' · ')}</span>
           </span>
           <span className="row-tools">
-            <button type="button" className="link-btn" disabled={busy} onClick={() => setEditing(editing?.id === a.id ? null : a)}>
-              Изменить
+            <button type="button" className="link-btn" disabled={busy} aria-expanded={editing?.id === a.id} onClick={() => setEditing(editing?.id === a.id ? null : a)}>
+              Настройки
             </button>
             <button type="button" className="link-btn" disabled={busy} onClick={() => setRemoving(a)}>
               Отключить
@@ -67,6 +75,12 @@ export default function AccountsSection({ onChange, toast, synced }: Props) {
         <EditForm
           key={editing.id}
           account={editing}
+          settings={settings[editing.id] ?? null}
+          onSettings={(b) => {
+            setSettings((m) => ({ ...m, [editing.id]: b }));
+            toast(b.notify ? `Уведомления о письмах ${editing.email} включены` : `О письмах ${editing.email} больше не уведомлять`);
+          }}
+          toast={toast}
           onDone={(a, changed) => {
             setEditing(null);
             toast(changed ? `Пароль ${a.email} обновлён` : `${a.email} сохранён`);
@@ -113,8 +127,21 @@ export default function AccountsSection({ onChange, toast, synced }: Props) {
   );
 }
 
-/** Изменить ящик: имя в письмах и новый пароль приложения — когда старый отозвали или он сменился. */
-function EditForm({ account, onDone, onCancel }: { account: AccountView; onDone: (a: AccountView, password: boolean) => void; onCancel: () => void }) {
+type EditProps = {
+  account: AccountView;
+  /** Настройки ящика на этом устройстве; null — ещё не загрузились. */
+  settings: BoxSettings | null;
+  onSettings: (b: BoxSettings) => void;
+  toast: (text: string) => void;
+  onDone: (a: AccountView, password: boolean) => void;
+  onCancel: () => void;
+};
+
+/**
+ * Настройки ящика: уведомления о его новых письмах (на этом устройстве, сразу), имя в письмах и новый пароль
+ * приложения — когда старый отозвали или он сменился (они — у ящика на всех устройствах, по «Сохранить»).
+ */
+function EditForm({ account, settings, onSettings, toast, onDone, onCancel }: EditProps) {
   const [name, setName] = useState(account.name);
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -135,6 +162,20 @@ function EditForm({ account, onDone, onCancel }: { account: AccountView; onDone:
       }}
     >
       <p className="cloud-form-title">{account.email}</p>
+      <label className="cloud-check">
+        <input
+          type="checkbox"
+          role="switch"
+          aria-label="Уведомления о новых письмах"
+          checked={settings?.notify ?? true}
+          disabled={!settings}
+          onChange={(e) => api.boxSettingsSet(account.id, e.target.checked).then(onSettings, (err) => toast(message(err)))}
+        />
+        <span className="row-label">
+          <span>Уведомления о новых письмах</span>
+          <span className="small muted">На этом устройстве. Общий выключатель уведомлений — в разделе «Уведомления».</span>
+        </span>
+      </label>
       <label className="field">
         <span>Имя в письмах</span>
         <input autoComplete="name" placeholder="Иван Петров" value={name} onChange={(e) => setName(e.target.value)} disabled={busy} />
@@ -195,7 +236,7 @@ function AddForm({ onDone, onCancel }: { onDone: (a: AccountView, folders: numbe
       <p className="cloud-form-title">Новый ящик</p>
       <label className="field">
         <span>Адрес</span>
-        <input type="email" inputMode="email" autoComplete="username" autoCapitalize="none" spellCheck={false} placeholder="имя@yandex.ru" value={email} onChange={(e) => setEmail(e.target.value)} disabled={busy} />
+        <input type="email" inputMode="email" autoComplete="username" autoCapitalize="none" spellCheck={false} placeholder={ADDRESS_HINT[provider]} value={email} onChange={(e) => setEmail(e.target.value)} disabled={busy} />
       </label>
       <Seg label="Почта" value={provider} options={PROVIDERS} onChange={(v) => setPicked(v)} small />
       <p className="small muted">{PASSWORD_HINT[provider]}</p>

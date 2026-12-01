@@ -213,6 +213,60 @@ async fn prefetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     }
 }
 
+/// Новая своя папка ящика на сервере: CREATE и SUBSCRIBE (её увидят и другие почтовые программы), потом
+/// список папок ящика в базе — заново. `title` — название по-человечески; возвращается имя папки на сервере.
+/// Папка — на верхнем уровне, а если все папки сервера живут внутри «INBOX» (так у некоторых серверов), — там же.
+pub async fn create_folder(store: &Mutex<Store>, account: &Account, title: &str) -> Result<String, Error> {
+    let client = imap::connect(&account.imap, imap::mozilla_roots()).await?;
+    let mut session = imap::login(client, account, &account.imap).await?;
+    let result = create_folder_in(&mut session, store, account, title).await;
+    let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
+    result
+}
+
+pub(crate) async fn create_folder_in<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(session: &mut Session<S>, store: &Mutex<Store>, account: &Account, title: &str) -> Result<String, Error> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(Error::Other("Впишите название папки.".into()));
+    }
+    let server = &account.imap;
+    let names = timed(server, async { session.list(Some(""), Some("*")).await?.try_collect::<Vec<_>>().await }, |e| Error::Other(format!("{} не отдал список папок: {e}", server.host))).await?;
+    let delimiter = names.iter().find_map(|n| n.delimiter().map(str::to_string));
+    if let Some(d) = delimiter.as_deref().filter(|d| title.contains(d)) {
+        return Err(Error::Other(format!("Знак «{d}» в названии папки нельзя: им сервер отделяет вложенные папки.")));
+    }
+    let name = format!("{}{}", personal_prefix(&names.iter().map(|n| n.name()).collect::<Vec<_>>(), delimiter.as_deref()), imap::encode_utf7(title));
+    let same = imap::decode_utf7(&name).to_lowercase();
+    if names.iter().any(|n| imap::decode_utf7(n.name()).to_lowercase() == same) {
+        return Err(Error::Other(format!("Папка «{title}» уже есть.")));
+    }
+    timed(server, session.create(&name), |e| match e {
+        async_imap::error::Error::No(text) | async_imap::error::Error::Bad(text) => Error::Other(format!("{} не создал папку «{title}»: {}", server.host, text.trim())),
+        async_imap::error::Error::Io(_) | async_imap::error::Error::ConnectionLost => Error::Network(format!("{}: связь оборвалась — папка не создана.", server.host)),
+        other => Error::Other(format!("{} не создал папку «{title}» ({other}).", server.host)),
+    })
+    .await?;
+    // Подписка — чтобы папку показывали и программы, которые видят только подписанные; не вышло — не беда.
+    let _ = timed(server, session.subscribe(&name), |e| Error::Other(e.to_string())).await;
+    let folders = imap::list_folders(session, server).await?;
+    with_db(store, |db| maildb::save_folders(db, &account::id_of(&account.email), &folders))?;
+    Ok(name)
+}
+
+/// Где на сервере живут свои папки: на верхнем уровне (`""`) или внутри «INBOX» («INBOX.»), если там
+/// все папки, кроме самих «Входящих».
+fn personal_prefix(names: &[&str], delimiter: Option<&str>) -> String {
+    let Some(d) = delimiter else { return String::new() };
+    let inner = format!("INBOX{d}");
+    let others: Vec<&&str> = names.iter().filter(|n| !n.eq_ignore_ascii_case("INBOX")).collect();
+    let all_inside = !others.is_empty() && others.iter().all(|n| n.len() > inner.len() && n.get(..inner.len()).is_some_and(|p| p.eq_ignore_ascii_case(&inner)));
+    // Так, как пишет сам сервер: «INBOX.» или «inbox.».
+    match others.first().and_then(|n| n.get(..inner.len())) {
+        Some(p) if all_inside => p.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn with_db<T>(store: &Mutex<Store>, f: impl FnOnce(&mut rusqlite::Connection) -> maildb::Result<T>) -> Result<T, Error> {
     let mut st = store.lock().map_err(|_| Error::Other("база занята".to_string()))?;
     f(st.conn_mut()).map_err(|e| Error::Other(format!("база писем: {e}")))
@@ -749,6 +803,46 @@ Sale!\r\n";
             let st = store.lock().unwrap();
             assert_eq!(maildb::list(st.conn(), &Place::Role(Role::Inbox), "", None, 1).unwrap().rows[0].subject, "IDLE");
             let _ = id;
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Свои папки — на верхнем уровне, а у серверов, где всё внутри «INBOX», — там же.
+    #[test]
+    fn where_own_folders_live() {
+        assert_eq!(personal_prefix(&["INBOX", "Sent", "Работа"], Some("/")), "");
+        assert_eq!(personal_prefix(&["INBOX", "INBOX.Sent", "INBOX.Trash"], Some(".")), "INBOX.");
+        assert_eq!(personal_prefix(&["INBOX", "inbox.Drafts"], Some(".")), "inbox.");
+        assert_eq!(personal_prefix(&["INBOX"], Some(".")), "");
+        assert_eq!(personal_prefix(&["INBOX", "INBOX.Sent", "Archive"], Some(".")), "");
+        assert_eq!(personal_prefix(&["INBOX", "Sent"], None), "");
+    }
+
+    /// Новая папка — на сервере (по-русски — в modified UTF-7) и сразу в базе; та же ещё раз, пустое
+    /// название и знак-разделитель — понятная ошибка, на сервере ничего не создаётся.
+    #[test]
+    fn new_own_folder() {
+        let Some(d) = crate::imap::tests::dovecot() else { return };
+        let (dir, store) = store();
+        let server = Server::new("127.0.0.1", d.port);
+        let account = Account { email: "test@example.com".into(), login: "test".into(), ..demo("pass", server.clone()) };
+        rt().block_on(async {
+            let tcp = TcpStream::connect(("127.0.0.1", d.port)).await.unwrap();
+            let mut session = imap::login(async_imap::Client::new(tcp), &account, &server).await.unwrap();
+            let name = create_folder_in(&mut session, &store, &account, "  Счета 2026 ").await.unwrap();
+            assert_eq!(imap::decode_utf7(&name), "Счета 2026");
+            let listed: Vec<String> = session.list(Some(""), Some("*")).await.unwrap().try_collect::<Vec<_>>().await.unwrap().iter().map(|n| n.name().to_string()).collect();
+            assert!(listed.contains(&name), "{listed:?}");
+            let boxes = maildb::box_folders(store.lock().unwrap().conn()).unwrap();
+            assert!(boxes.iter().any(|b| b.title == "Счета 2026" && b.name == name), "{boxes:?}");
+            let again = create_folder_in(&mut session, &store, &account, "счета 2026").await.unwrap_err();
+            assert!(again.to_string().contains("уже есть"), "{again}");
+            let empty = create_folder_in(&mut session, &store, &account, "   ").await.unwrap_err();
+            assert!(empty.to_string().contains("название"), "{empty}");
+            let delimiter = session.list(Some(""), Some("*")).await.unwrap().try_collect::<Vec<_>>().await.unwrap().iter().find_map(|n| n.delimiter().map(str::to_string)).unwrap();
+            let nested = create_folder_in(&mut session, &store, &account, &format!("Работа{delimiter}Проекты")).await.unwrap_err();
+            assert!(nested.to_string().contains("нельзя"), "{nested}");
         });
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

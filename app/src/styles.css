@@ -32,6 +32,217 @@
   color: var(--ink2);
 }
 
+/* Меню слева: папки прокручиваются, внизу всегда на виду «Настройки» и какой ящик показан. */
+
+.app.wide .side {
+  overflow: hidden;
+  padding-bottom: 14px;
+}
+
+.side-scroll {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  margin: 0 -14px;
+  padding: 0 14px 8px;
+  overflow-y: auto;
+}
+
+.side-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+/* «Папки» в меню слева: заголовок со стрелкой, под ним свои папки ящиков отступом и «Новая папка». */
+
+.navitem.tree-head > svg:last-child {
+  margin-left: auto;
+}
+
+.tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: -2px 0 2px;
+}
+
+.navitem.sub {
+  min-height: 36px;
+  padding-left: 34px;
+  font-size: 14px;
+}
+
+.navitem.sub > span:not(.navcount) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-box {
+  margin: 6px 0 0 34px;
+  overflow: hidden;
+  color: var(--ink3, var(--ink2));
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Значок ящика: снимок профиля или буква в кружке; несколько ящиков — внахлёст. */
+
+.avatar {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  object-fit: cover;
+  color: #fff;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.avatar-stack {
+  flex: none;
+  display: inline-flex;
+}
+
+.avatar-stack .avatar + .avatar {
+  margin-left: -9px;
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+/* Внизу меню слева — какой ящик показан; список ящиков открывается над кнопкой. */
+
+.scope {
+  position: relative;
+}
+
+.scope-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+}
+
+.scope-btn:hover,
+.scope-btn[aria-expanded='true'] {
+  background: var(--inset);
+}
+
+.scope-btn > svg {
+  flex: none;
+  color: var(--ink3, var(--ink2));
+}
+
+.scope-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu.scope-menu {
+  position: fixed;
+  top: auto;
+  right: auto;
+  z-index: 30;
+  min-width: 0;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.menu .scope-row,
+.scope-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+}
+
+.scope-row:hover {
+  background: var(--inset);
+}
+
+.scope-row .lines {
+  flex: 1;
+  min-width: 0;
+}
+
+.scope-row .title,
+.scope-row .sub {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scope-row .navcount {
+  flex: none;
+}
+
+.scope-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  color: var(--own);
+}
+
+.menu .scope-add {
+  color: var(--ink2);
+  font-size: 14px;
+}
+
+/* На телефоне — тот же выбор строками на экране «Папки». */
+
+.scope-list .scope-row {
+  min-height: 60px;
+  padding: 8px 4px;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.scope-list .scope-row:first-child {
+  border-top: 0;
+}
+
+/* Настройки → «Ящики»: значок ящика в строке. */
+
+.row.account-row {
+  justify-content: flex-start;
+}
+
+.row.account-row > .lines {
+  flex: 1;
+  min-width: 0;
+}
+
 /* Ход загрузки писем под полем поиска. */
 
 .mail-status {

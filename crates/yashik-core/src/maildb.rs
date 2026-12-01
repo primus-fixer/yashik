@@ -416,7 +416,7 @@ pub enum Place {
 }
 
 /// Фильтры списка и поиска.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Filter {
     /// По всей почте, а не только в этой папке (кроме «Спама» и «Корзины»).
     #[serde(default)]
@@ -433,6 +433,9 @@ pub struct Filter {
     /// Рассылки: `Some(true)` — только они, `Some(false)` — без них (личные), `None` — все.
     #[serde(default)]
     pub lists: Option<bool>,
+    /// Только письма одного ящика (номер ящика) — переключатель ящиков на экране; `None` — все ящики.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Найденное: письма и, если по запросу ничего не было, а в другой раскладке нашлось, — каким запросом искали.
@@ -527,6 +530,10 @@ fn rows(db: &Connection, place: &Place, fts: Option<&str>, filter: &Filter, befo
         Some(true) => sql.push_str(" AND m.list_id IS NOT NULL"),
         Some(false) => sql.push_str(" AND m.list_id IS NULL"),
         None => {}
+    }
+    if let Some(account) = &filter.account {
+        sql.push_str(" AND m.account = ?");
+        args.push(account.clone().into());
     }
     if let Some(expr) = fts {
         sql.push_str(" AND mail_fts MATCH ?");
@@ -744,15 +751,21 @@ pub fn row_ids(db: &Connection, place: &Place, id: i64) -> Result<Vec<i64>> {
 }
 
 /// Непрочитанные письма места — «Отметить все прочитанными». `lists` — как у списка: только рассылки,
-/// без них или все.
-pub fn unread_ids(db: &Connection, place: &Place, lists: Option<bool>) -> Result<Vec<i64>> {
-    let (cond, args) = place_sql(place);
+/// без них или все; `account` — только этого ящика.
+pub fn unread_ids(db: &Connection, place: &Place, lists: Option<bool>, account: Option<&str>) -> Result<Vec<i64>> {
+    let (cond, mut args) = place_sql(place);
     let lists = match lists {
         Some(true) => " AND m.list_id IS NOT NULL",
         Some(false) => " AND m.list_id IS NULL",
         None => "",
     };
-    let sql = format!("SELECT m.id FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.hidden = 0 AND m.seen = 0 AND {cond}{lists}");
+    let one = if let Some(a) = account {
+        args.push(a.to_string().into());
+        " AND m.account = ?"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT m.id FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder WHERE m.hidden = 0 AND m.seen = 0 AND {cond}{lists}{one}");
     let mut st = db.prepare(&sql)?;
     let rows = st.query_map(rusqlite::params_from_iter(args), |r| r.get(0))?;
     rows.collect()
@@ -788,26 +801,39 @@ pub struct Fresh {
 }
 
 /// Непрочитанные письма «Входящих», пришедшие на сервер позже `after` (секунды Unix), новые первыми, и сколько
-/// их всего.
-pub fn fresh_inbox(db: &Connection, after: i64, limit: u32, lists: bool) -> Result<(Vec<Fresh>, u32)> {
-    let cond = format!(
+/// их всего. `muted` — ящики, о письмах которых не уведомлять (настройка ящика).
+pub fn fresh_inbox(db: &Connection, after: i64, limit: u32, lists: bool, muted: &[String]) -> Result<(Vec<Fresh>, u32)> {
+    let mut cond = String::from(
         "FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
-         WHERE f.role = 'inbox' AND m.seen = 0 AND m.hidden = 0 AND m.date > ?1{}",
-        if lists { "" } else { " AND m.list_id IS NULL" }
+         WHERE f.role = 'inbox' AND m.seen = 0 AND m.hidden = 0 AND m.date > ?",
     );
-    let total: u32 = db.query_row(&format!("SELECT COUNT(DISTINCT COALESCE(m.message_id, 'id:' || m.id)) {cond}"), [after], |r| r.get(0))?;
-    let mut st = db.prepare(&format!("SELECT m.id, CASE WHEN m.from_name <> '' THEN m.from_name ELSE m.from_addr END, m.subject, m.date {cond} ORDER BY m.date DESC LIMIT ?2"))?;
-    let rows = st.query_map(params![after, limit], |r| Ok(Fresh { id: r.get(0)?, who: r.get(1)?, subject: r.get(2)?, date: r.get(3)? }))?;
+    let mut args: Vec<rusqlite::types::Value> = vec![after.into()];
+    if !lists {
+        cond.push_str(" AND m.list_id IS NULL");
+    }
+    if !muted.is_empty() {
+        cond.push_str(&format!(" AND m.account NOT IN ({})", vec!["?"; muted.len()].join(", ")));
+        args.extend(muted.iter().map(|a| rusqlite::types::Value::from(a.clone())));
+    }
+    let total: u32 = db.query_row(&format!("SELECT COUNT(DISTINCT COALESCE(m.message_id, 'id:' || m.id)) {cond}"), rusqlite::params_from_iter(args.iter()), |r| r.get(0))?;
+    let mut st = db.prepare(&format!("SELECT m.id, CASE WHEN m.from_name <> '' THEN m.from_name ELSE m.from_addr END, m.subject, m.date {cond} ORDER BY m.date DESC LIMIT ?"))?;
+    args.push(i64::from(limit).into());
+    let rows = st.query_map(rusqlite::params_from_iter(args), |r| Ok(Fresh { id: r.get(0)?, who: r.get(1)?, subject: r.get(2)?, date: r.get(3)? }))?;
     Ok((rows.collect::<Result<_>>()?, total))
 }
 
 /// Сколько непрочитанных в общих папках — для меню.
 pub fn unread(db: &Connection, lists_apart: bool) -> Result<Vec<(String, u32)>> {
+    unread_of(db, lists_apart, None)
+}
+
+/// То же у одного ящика (`account` — номер ящика) или у всех.
+pub fn unread_of(db: &Connection, lists_apart: bool, account: Option<&str>) -> Result<Vec<(String, u32)>> {
     let mut st = db.prepare(
         "SELECT f.role, COUNT(*), SUM(m.list_id IS NOT NULL) FROM mail_message m JOIN mail_folder f ON f.account = m.account AND f.name = m.folder
-         WHERE m.seen = 0 AND m.hidden = 0 GROUP BY f.role",
+         WHERE m.seen = 0 AND m.hidden = 0 AND (?1 IS NULL OR m.account = ?1) GROUP BY f.role",
     )?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?)))?;
+    let rows = st.query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?)))?;
     let mut out = Vec::new();
     for row in rows {
         let (role, all, lists) = row?;
@@ -1342,6 +1368,38 @@ mod tests {
         assert_eq!(search_folders(&db, "a", &inbox, true).unwrap(), ["INBOX", "Sent"]);
     }
 
+    /// Переключатель ящиков: список, «Важное» (звёздочка везде, кроме «Спама» и «Корзины»), счётчики
+    /// и «Все прочитаны» — у одного ящика или у всех.
+    #[test]
+    fn one_box_or_all() {
+        let mut db = db();
+        for a in ["a", "b"] {
+            save_folders(&mut db, a, &[folder("INBOX", Role::Inbox), folder("Archive", Role::Other), folder("Spam", Role::Junk)]).unwrap();
+        }
+        let star = |mut h: Header| {
+            h.flags.flagged = true;
+            h
+        };
+        save_messages(&mut db, "a", "INBOX", &[header(1, 300, "Письмо в a", "Аня"), star(header(2, 200, "Важное в a", "Аня"))]).unwrap();
+        save_messages(&mut db, "a", "Spam", &[star(header(1, 100, "Важный спам", "Лотерея"))]).unwrap();
+        save_messages(&mut db, "b", "INBOX", &[header(1, 250, "Письмо в b", "Боря")]).unwrap();
+        save_messages(&mut db, "b", "Archive", &[star(header(1, 150, "Важное в b", "Боря"))]).unwrap();
+        let inbox = Place::Role(Role::Inbox);
+        let subjects = |f: Filter| list_filtered(&db, &inbox, "", &f, None, 10).unwrap().rows.into_iter().map(|r| r.subject).collect::<Vec<_>>();
+        let only = |a: &str| Some(a.to_string());
+        assert_eq!(subjects(Filter::default()), ["Письмо в a", "Письмо в b", "Важное в a"]);
+        assert_eq!(subjects(Filter { account: only("b"), ..Default::default() }), ["Письмо в b"]);
+        let important = Filter { everywhere: true, flagged: true, ..Default::default() };
+        assert_eq!(subjects(important.clone()), ["Важное в a", "Важное в b"]);
+        assert_eq!(subjects(Filter { account: only("a"), ..important }), ["Важное в a"]);
+        let count = |a: Option<&str>| unread_of(&db, false, a).unwrap().into_iter().collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(count(None).get("inbox"), Some(&3));
+        assert_eq!(count(Some("b")).get("inbox"), Some(&1));
+        assert_eq!(count(Some("b")).get("junk"), None);
+        assert_eq!(unread_ids(&db, &inbox, None, Some("a")).unwrap().len(), 2);
+        assert_eq!(unread_ids(&db, &inbox, None, None).unwrap().len(), 3);
+    }
+
     #[test]
     fn own_folders_of_each_box() {
         let mut db = db();
@@ -1360,9 +1418,16 @@ mod tests {
         read.flags.seen = true;
         save_messages(&mut db, "a", "INBOX", &[header(1, 100, "старое", "Юлия"), header(2, 200, "новое", "Андрей"), read]).unwrap();
         save_messages(&mut db, "a", "Sent", &[header(1, 400, "моё", "я")]).unwrap();
-        let (list, total) = fresh_inbox(&db, 150, 10, true).unwrap();
+        let (list, total) = fresh_inbox(&db, 150, 10, true, &[]).unwrap();
         assert_eq!((list.iter().map(|f| (f.who.as_str(), f.subject.as_str())).collect::<Vec<_>>(), total), (vec![("Андрей", "новое")], 1));
-        assert_eq!(fresh_inbox(&db, 0, 1, true).unwrap().1, 2);
+        assert_eq!(fresh_inbox(&db, 0, 1, true, &[]).unwrap().1, 2);
+        // Уведомления ящика выключены — о его письмах ни слова, о письмах других ящиков — как обычно.
+        save_folders(&mut db, "b", &[folder("INBOX", Role::Inbox)]).unwrap();
+        save_messages(&mut db, "b", "INBOX", &[header(1, 500, "из b", "Борис")]).unwrap();
+        assert_eq!(fresh_inbox(&db, 0, 10, true, &[]).unwrap().1, 3);
+        let (list, total) = fresh_inbox(&db, 0, 10, true, &["a".to_string()]).unwrap();
+        assert_eq!((list.iter().map(|f| f.subject.as_str()).collect::<Vec<_>>(), total), (vec!["из b"], 1));
+        assert_eq!(fresh_inbox(&db, 0, 10, true, &["a".to_string(), "b".to_string()]).unwrap().1, 0);
     }
 
     #[test]
@@ -1381,7 +1446,7 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&top[0].id) && inbox_ids.contains(&top[0].id));
         assert_eq!(row_ids(&db, &inbox, top[1].id).unwrap(), [top[1].id]);
-        assert_eq!(unread_ids(&db, &inbox, None).unwrap().len(), 3);
+        assert_eq!(unread_ids(&db, &inbox, None, None).unwrap().len(), 3);
         assert_eq!(move_targets(&db, "a").unwrap().iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(), ["INBOX", "Sent", "Work"]);
     }
 
@@ -1396,8 +1461,8 @@ mod tests {
         assert_eq!(rows(Some(false)), [("Привет".to_string(), None)]);
         assert_eq!(rows(None).len(), 2);
         // Уведомления — о личных письмах; рассылки — только если они вместе с личными.
-        assert_eq!(fresh_inbox(&db, 0, 10, false).unwrap().1, 1);
-        assert_eq!(fresh_inbox(&db, 0, 10, true).unwrap().1, 2);
+        assert_eq!(fresh_inbox(&db, 0, 10, false, &[]).unwrap().1, 1);
+        assert_eq!(fresh_inbox(&db, 0, 10, true, &[]).unwrap().1, 2);
         assert_eq!(unread(&db, true).unwrap(), [("newsletters".to_string(), 1), ("inbox".to_string(), 1)]);
         let id = list(&db, &Place::Role(Role::Inbox), "Скидки", None, 1).unwrap().rows[0].id;
         let s = stored(&db, id).unwrap().unwrap();

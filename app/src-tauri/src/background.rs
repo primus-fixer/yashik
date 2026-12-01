@@ -13,6 +13,8 @@ use yashik_core::{maildb, Store};
 
 /// Уведомлять о новых письмах: on / off (по умолчанию — да).
 const NOTIFY: &str = "mail.notify";
+/// Ящики, о письмах которых на этом устройстве не уведомлять: номера ящиков, по одному в строке.
+const MUTED: &str = "mail.notify_off";
 /// Закрытое окно остаётся в трее: on / off (по умолчанию — да; только компьютер).
 const BACKGROUND: &str = "mail.background";
 /// До какого времени прихода письма уже уведомляли (секунды Unix).
@@ -61,7 +63,7 @@ pub(crate) fn notice(st: &Store, quiet: bool, private: bool) -> Option<(String, 
         let _ = st.set_meta(NOTIFIED, &now.to_string());
         return None;
     };
-    let (fresh, total) = maildb::fresh_inbox(st.conn(), last, 3, !apart).unwrap_or_default();
+    let (fresh, total) = maildb::fresh_inbox(st.conn(), last, 3, !apart, &muted(st)).unwrap_or_default();
     if let Some(newest) = fresh.first() {
         let _ = st.set_meta(NOTIFIED, &newest.date.max(last).to_string());
     }
@@ -79,6 +81,43 @@ pub(crate) fn notice(st: &Store, quiet: bool, private: bool) -> Option<(String, 
         who.dedup();
         (format!("{total} {}", letters(total)), format!("От: {}{}", who.join(", "), if total as usize > fresh.len() { " и других" } else { "" }))
     })
+}
+
+/// Ящики, у которых на этом устройстве выключены уведомления о новых письмах.
+pub(crate) fn muted(st: &Store) -> Vec<String> {
+    st.meta(MUTED).ok().flatten().map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// Ящик отключили — его настройки на этом устройстве больше не нужны.
+pub(crate) fn forget_box(st: &Store, account: &str) {
+    let list: Vec<String> = muted(st).into_iter().filter(|a| a != account).collect();
+    let _ = st.set_meta(MUTED, &list.join("\n"));
+}
+
+/// Настройки ящика на этом устройстве.
+#[derive(Serialize)]
+pub struct BoxSettings {
+    /// Уведомлять о новых письмах этого ящика (если уведомления вообще включены).
+    notify: bool,
+}
+
+#[tauri::command]
+pub fn box_settings(state: State<'_, AppState>, account: String) -> Res<BoxSettings> {
+    let st = state.store()?;
+    Ok(BoxSettings { notify: !muted(&st).contains(&account) })
+}
+
+/// Уведомления о письмах одного ящика — включить или выключить на этом устройстве.
+#[tauri::command]
+pub fn box_settings_set(state: State<'_, AppState>, account: String, notify: bool) -> Res<BoxSettings> {
+    let st = state.store()?;
+    let mut list = muted(&st);
+    list.retain(|a| *a != account);
+    if !notify {
+        list.push(account);
+    }
+    st.set_meta(MUTED, &list.join("\n")).map_err(err)?;
+    Ok(BoxSettings { notify })
 }
 
 fn meta(state: &AppState, key: &str) -> Option<String> {
@@ -272,7 +311,7 @@ pub fn background_set(app: AppHandle, state: State<'_, AppState>, notify: Option
 
 #[cfg(test)]
 mod tests {
-    use super::{letters, notice, NOTIFIED, NOTIFY};
+    use super::{letters, notice, MUTED, NOTIFIED, NOTIFY};
     use yashik_core::imap::{Folder, Role};
     use yashik_core::maildb::{self, Header};
 
@@ -303,8 +342,15 @@ mod tests {
         maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(5, 600, "в", "Ольга")]).unwrap();
         assert_eq!(notice(&st, true, false), None);
         assert_eq!(notice(&st, false, false), None, "уже запомнено");
+        // У ящика «a» уведомления выключены — о его письмах молчим, о письмах ящика «b» — как обычно.
+        st.set_meta(MUTED, "a").unwrap();
+        maildb::save_folders(st.conn_mut(), "b", &[Folder { name: "INBOX".into(), title: "Входящие".into(), role: Role::Inbox, selectable: true }]).unwrap();
+        maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(7, 650, "д", "Аня")]).unwrap();
+        assert_eq!(notice(&st, false, false), None);
+        maildb::save_messages(st.conn_mut(), "b", "INBOX", &[letter(1, 660, "е", "Вера")]).unwrap();
+        assert_eq!(notice(&st, false, false), Some(("Вера".to_string(), "е".to_string())));
         st.set_meta(NOTIFY, "off").unwrap();
-        maildb::save_messages(st.conn_mut(), "a", "INBOX", &[letter(6, 700, "г", "Пётр")]).unwrap();
+        maildb::save_messages(st.conn_mut(), "b", "INBOX", &[letter(6, 700, "г", "Пётр")]).unwrap();
         assert_eq!(notice(&st, false, false), None);
         drop(st);
         let _ = std::fs::remove_dir_all(dir);
