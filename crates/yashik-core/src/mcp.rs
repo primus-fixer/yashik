@@ -168,6 +168,7 @@ pub fn read(store: &Store, visible: &[String], email: &dyn Fn(&str) -> String, t
                 attachments: args.get("attachments").and_then(Value::as_bool).unwrap_or(false),
                 since,
                 lists: args.get("newsletters").and_then(Value::as_bool),
+                account: None,
             };
             // Берётся с запасом: письма ящиков, которых Claude не видит, отсеиваются.
             let page = maildb::list_filtered(db, &place, query, &filter, None, 200).map_err(|e| e.to_string())?;

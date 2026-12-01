@@ -13,6 +13,8 @@ pub use kit_core::store::{Event, EventBody, Store};
 /// Ящики: адрес, сервер, вход.
 pub mod account;
 pub mod archive;
+/// Значок ящика: снимок профиля, если служба отдаёт его по адресу без входа.
+pub mod avatar;
 pub mod autoconfig;
 pub mod backup;
 /// IMAP: вход в ящик и его папки.

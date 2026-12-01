@@ -1,12 +1,22 @@
 /** Общие папки: у каждого ящика они свои, в «Ящике» — одним списком из всех ящиков. */
-export type FolderId = 'inbox' | 'newsletters' | 'sent' | 'drafts' | 'spam' | 'trash';
+export type FolderId = 'inbox' | 'flagged' | 'newsletters' | 'sent' | 'drafts' | 'spam' | 'trash';
 
 /** `role` — назначение папки в ядре; `empty` — пока ящиков нет, `nothing` — ящики есть, а писем нет.
- *  `lists` — папка рассылок: письма из «Входящих», которые пришли от рассылок (она есть, пока рассылки отдельно). */
-export type Folder = { id: FolderId; role: string; label: string; icon: string; empty: string; nothing: string; lists?: boolean };
+ *  `lists` — папка рассылок: письма из «Входящих», которые пришли от рассылок (она есть, пока рассылки отдельно).
+ *  `flagged` — «Важное»: письма со звёздочкой из всех папок, кроме «Спама» и «Корзины». */
+export type Folder = { id: FolderId; role: string; label: string; icon: string; empty: string; nothing: string; lists?: boolean; flagged?: boolean };
 
 export const FOLDERS: Folder[] = [
   { id: 'inbox', role: 'inbox', label: 'Входящие', icon: 'inbox', empty: 'Ящиков пока нет. Подключите первый — письма из всех ящиков будут здесь, одним списком.', nothing: 'Во «Входящих» пусто.' },
+  {
+    id: 'flagged',
+    role: 'inbox',
+    flagged: true,
+    label: 'Важное',
+    icon: 'star',
+    empty: 'Здесь будут письма со звёздочкой «Важное» из всех ящиков и папок.',
+    nothing: 'Важных писем нет. Отметьте письмо звёздочкой — оно появится здесь.',
+  },
   {
     id: 'newsletters',
     role: 'inbox',
@@ -27,5 +37,5 @@ export const folder = (id: FolderId): Folder => FOLDERS.find((f) => f.id === id)
 /** Общие папки на экране: «Рассылки» — только когда они отдельно от личных писем. */
 export const shownFolders = (apart: boolean): Folder[] => FOLDERS.filter((f) => apart || !f.lists);
 
-/** Папка письма по назначению — по-русски (у «Входящих» и «Рассылок» оно одно). */
-export const roleLabel = (role: string): string | undefined => FOLDERS.find((f) => f.role === role && !f.lists)?.label;
+/** Папка письма по назначению — по-русски (у «Входящих», «Важного» и «Рассылок» оно одно). */
+export const roleLabel = (role: string): string | undefined => FOLDERS.find((f) => f.role === role && !f.lists && !f.flagged)?.label;

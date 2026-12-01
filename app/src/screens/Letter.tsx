@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, isMobileApp, message, runsCode, type LetterView, type Person, type Plans, type ThreadLetter } from '../api';
 import { overlayOpen, useKeys } from '../keys';
+import { stored } from '@primus-fixer/kit/ui';
 import { FOLDERS } from '../folders';
 import ListBand from './ListBand';
 import MovePicker from './MovePicker';
@@ -21,6 +22,11 @@ const shortDate = (ts: number) => {
 };
 
 const size = (n: number) => (n < 1024 ? `${n} Б` : n < 1024 * 1024 ? `${Math.round(n / 1024)} КБ` : `${(n / 1024 / 1024).toFixed(1).replace('.', ',')} МБ`);
+
+/** Картинки из интернета в письмах: «auto» — сразу (кроме «Спама»), «button» — только по кнопке. Настройка устройства. */
+export type Pictures = 'auto' | 'button';
+export const IMAGES_KEY = 'yashik.images';
+export const picturesMode = (): Pictures => (stored(IMAGES_KEY, 'auto') === 'button' ? 'button' : 'auto');
 
 const who = (p: Person) => p.name || p.addr;
 
@@ -125,7 +131,9 @@ type BodyProps = {
 function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, onFlags, toast, several, head }: BodyProps) {
   const [l, setL] = useState<LetterView | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Попросили показать картинки; без этого — по настройке (сразу, а в «Спаме» — по кнопке).
   const [images, setImages] = useState(false);
+  const [auto] = useState(() => picturesMode() === 'auto');
   const [busy, setBusy] = useState(false);
   const [snoozing, setSnoozing] = useState(false);
   // «Ещё»: непрочитанным, в папку, в спам; «В папку…» — выбор папки.
@@ -147,7 +155,7 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
 
   useEffect(() => {
     let live = true;
-    api.letterOpen(id, images).then(
+    api.letterOpen(id, images, auto).then(
       (v) => {
         if (!live) return;
         setL(v);
@@ -324,14 +332,14 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
 
           {l.images_blocked && (
             <div className="letter-images">
-              <span className="small muted">Картинки из интернета скрыты: по ним отправитель узнаёт, что письмо открыто.</span>
+              <span className="small muted">{l.role === 'junk' && auto ? 'В «Спаме» картинки из интернета скрыты' : 'Картинки из интернета скрыты'}: по ним отправитель узнаёт, что письмо открыто.</span>
               <button type="button" className="link-btn" onClick={() => setImages(true)}>
                 Показать картинки
               </button>
             </div>
           )}
 
-          {l.html ? <Html html={l.html} images={images} /> : <Text text={l.text} />}
+          {l.html ? <Html html={l.html} images={images || (auto && l.role !== 'junk')} /> : <Text text={l.text} />}
 
           {l.attachments.length > 0 && (
             <div className="folder-list">

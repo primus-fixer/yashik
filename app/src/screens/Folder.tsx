@@ -42,8 +42,9 @@ const PERIODS: [Period, string, number][] = [
 type Filters = { everywhere: boolean; unread: boolean; flagged: boolean; attachments: boolean; period: Period };
 const NO_FILTERS: Filters = { everywhere: false, unread: false, flagged: false, attachments: false, period: 'all' };
 
-/** Фильтры для команды: срок — от сейчас; рассылки — только они, без них или все (поиск «везде» — все). */
-const toFilter = (f: Filters, lists: boolean | null): Filter => {
+/** Фильтры для команды: срок — от сейчас; рассылки — только они, без них или все (поиск «везде» — все);
+ *  account — показан один ящик. */
+const toFilter = (f: Filters, lists: boolean | null, account: string | null): Filter => {
   const days = PERIODS.find(([p]) => p === f.period)?.[2] ?? 0;
   return {
     everywhere: f.everywhere,
@@ -52,6 +53,7 @@ const toFilter = (f: Filters, lists: boolean | null): Filter => {
     attachments: f.attachments,
     since: days ? Math.floor(Date.now() / 1000) - days * 86400 : null,
     lists: f.everywhere ? null : lists,
+    account,
   };
 };
 
@@ -85,6 +87,8 @@ type Props = {
   changed?: number;
   /** С письмами что-то сделали из списка — для счётчиков непрочитанных и письма, открытого рядом. */
   onActed?: (ids: number[], action: LetterAction) => void;
+  /** Показан один ящик (переключатель ящиков): номер ящика; null — все вместе. */
+  scope?: string | null;
 };
 
 /** Строка списка: кто, тема, начало текста; когда, «важное», вложения. В поиске «везде» — ещё и папка. */
@@ -194,12 +198,14 @@ function Row({ r, onOpen, showPlace, plan, apart, open, selected, selecting, onS
 }
 
 /** Папка: заголовок, под ним поиск по почте с фильтрами, ниже письма всех ящиков, новые сверху. */
-export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast, openId, changed, onActed }: Props) {
+export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synced, accounts, mail, mailRev, onConnect, onBack, onOpen, toast, openId, changed, onActed, scope = null }: Props) {
   const f = box ? { ...folder('inbox'), role: '', label: box.title, icon: box.title === 'Отложенные' ? 'clock' : 'folder', nothing: 'В этой папке писем нет.' } : folder(id);
   const [plans, setPlans] = useState<Plans | null>(null);
   const [query, setQuery] = useState('');
   const [q, setQ] = useState('');
-  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+  // «Важное» — письма со звёздочкой отовсюду: «везде» и «важные» у него всегда, их кнопок нет.
+  const flaggedOnly = !box && !!f.flagged;
+  const [filters, setFilters] = useState<Filters>(flaggedOnly ? { ...NO_FILTERS, everywhere: true, flagged: true } : NO_FILTERS);
   const [focused, setFocused] = useState(false);
   const [rows, setRows] = useState<MessageRow[] | null>(null);
   const [switched, setSwitched] = useState<string | null>(null);
@@ -215,7 +221,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
   const [movingSel, setMovingSel] = useState(false);
   const [reload, setReload] = useState(0);
   // Другая папка, запрос или фильтры — выбор снимается; письма, которых в списке больше нет, из выбора уходят.
-  useEffect(() => setSelected([]), [id, q, filters, apart]);
+  useEffect(() => setSelected([]), [id, q, filters, apart, scope]);
   useEffect(() => {
     if (rows) setSelected((s) => (s.some((x) => !rows.some((r) => r.id === x)) ? s.filter((x) => rows.some((r) => r.id === x)) : s));
   }, [rows]);
@@ -250,22 +256,22 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
   };
   // Рассылки: в их папке — только они; во «Входящих», пока они отдельно, — без них (а поиск находит и их).
   const lists = box ? null : f.lists ? true : id === 'inbox' && apart && !q ? false : null;
-  const filter = toFilter(filters, lists);
+  const filter = toFilter(filters, lists, box ? null : scope);
   // Строка «Рассылки» во «Входящих»: какие рассылки пришли (непрочитанные).
   const [news, setNews] = useState<string[]>([]);
   const bundle = !box && id === 'inbox' && apart && newsUnread > 0;
   useEffect(() => {
     if (!bundle) return setNews([]);
     let live = true;
-    api.messages({ kind: 'role', role: 'inbox' }, '', null, { unread: true, lists: true }).then(
+    api.messages({ kind: 'role', role: 'inbox' }, '', null, { unread: true, lists: true, account: scope }).then(
       (p) => live && setNews([...new Set(p.rows.map((r) => r.list ?? r.who))]),
       () => undefined,
     );
     return () => {
       live = false;
     };
-  }, [bundle, synced, mailRev, newsUnread]);
-  const filtered = filters.everywhere || filters.unread || filters.flagged || filters.attachments || filters.period !== 'all';
+  }, [bundle, synced, mailRev, newsUnread, scope]);
+  const filtered = flaggedOnly ? filters.unread || filters.attachments || filters.period !== 'all' : filters.everywhere || filters.unread || filters.flagged || filters.attachments || filters.period !== 'all';
   useEffect(() => {
     if (!accounts) {
       setRows([]);
@@ -287,7 +293,12 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, q, filters, accounts, synced, mailRev, apart, reload]);
+  }, [id, q, filters, accounts, synced, mailRev, apart, reload, scope]);
+
+  // Другой ящик в переключателе — список с начала.
+  useEffect(() => {
+    shown.current = 0;
+  }, [scope]);
 
   // Письмо рядом со списком прочитали, отметили или убрали: перечитать столько писем, сколько уже показано
   // (страницами), — список не сворачивается к первой странице и не прыгает.
@@ -388,9 +399,10 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
   };
   const doAct = (action: LetterAction, done: (n: number) => string, folder?: string) => doActOn(selected, action, done, folder);
   const letters = (n: number) => count(n, 'письмо', 'письма', 'писем');
-  const unreadHere = !searching && !filtered && (rows ?? []).some((r) => !r.flags.seen);
+  // «Все прочитаны» — у обычной папки; у «Важного» (письма из разных папок) — нет.
+  const unreadHere = !flaggedOnly && !searching && !filtered && (rows ?? []).some((r) => !r.flags.seen);
   const readAll = () =>
-    api.folderReadAll(place, lists).then(
+    api.folderReadAll(place, lists, box ? null : scope).then(
       (n) => {
         toast(n ? `Прочитано: ${letters(n)}` : 'Непрочитанных нет');
         shown.current = 0;
@@ -534,11 +546,13 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
                 ['flagged', 'Важные'],
                 ['attachments', 'С вложениями'],
               ] as const
-            ).map(([key, label]) => (
-              <button key={key} type="button" className={`chip${filters[key] ? ' sel' : ''}`} aria-pressed={filters[key]} onClick={() => toggle(key)}>
-                {label}
-              </button>
-            ))}
+            )
+              .filter(([key]) => !flaggedOnly || (key !== 'everywhere' && key !== 'flagged'))
+              .map(([key, label]) => (
+                <button key={key} type="button" className={`chip${filters[key] ? ' sel' : ''}`} aria-pressed={filters[key]} onClick={() => toggle(key)}>
+                  {label}
+                </button>
+              ))}
             <select className={`chip${filters.period !== 'all' ? ' sel' : ''}`} aria-label="Срок" value={filters.period} onChange={(e) => setFilters({ ...filters, period: e.target.value as Period })}>
               {PERIODS.map(([p, label]) => (
                 <option key={p} value={p}>
@@ -547,7 +561,7 @@ export default function Folder({ id, box, apart, newsUnread = 0, onFolder, synce
               ))}
             </select>
             {filtered && (
-              <button type="button" className="link-btn" onClick={() => setFilters(NO_FILTERS)}>
+              <button type="button" className="link-btn" onClick={() => setFilters(flaggedOnly ? { ...NO_FILTERS, everywhere: true, flagged: true } : NO_FILTERS)}>
                 Сбросить
               </button>
             )}

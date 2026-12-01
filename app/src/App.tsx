@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LockScreen, PinFlow, applyTheme, store, stored, type PinMode, type ThemeMode } from '@primus-fixer/kit/ui';
-import { api, isMobileApp, LOCKED, message, type Draft, type LetterAction, type Later, type LockStatus, type MailStatus, type MessageRow } from './api';
+import { api, isMobileApp, LOCKED, message, type AccountView, type BoxFolder, type Draft, type LetterAction, type Later, type LockStatus, type MailStatus, type MessageRow } from './api';
 import { Icon, NAME, NAME_ACC } from './ui';
 import { shownFolders, type FolderId } from './folders';
 import Compose from './screens/Compose';
@@ -9,6 +9,8 @@ import { useKeys } from './keys';
 import Folder from './screens/Folder';
 import Letter from './screens/Letter';
 import Folders from './screens/Folders';
+import NewFolder from './screens/NewFolder';
+import { ScopeSwitch, useAvatars } from './screens/Boxes';
 import Settings from './screens/Settings';
 
 export type Route =
@@ -27,12 +29,9 @@ export type Nav = {
 
 const INBOX: Route = { name: 'folder', id: 'inbox' };
 
-/** Меню слева на компьютере: общие папки («Рассылки» — если они отдельно), свои папки ящиков, настройки. */
-const menu = (apart: boolean): { route: Route; label: string; icon: string }[] => [
-  ...shownFolders(apart).map((f) => ({ route: { name: 'folder', id: f.id } as Route, label: f.label, icon: f.icon })),
-  { route: { name: 'folders' }, label: 'Папки', icon: 'folder' },
-  { route: { name: 'settings' }, label: 'Настройки', icon: 'settings' },
-];
+/** Меню слева на компьютере: сверху «Входящие», «Важное», «Рассылки» (если они отдельно), «Отправленные»;
+ *  дальше «Папки» — раскрывающийся список своих папок ящиков; потом «Черновики», «Спам», «Корзина», «Настройки». */
+const UPPER: FolderId[] = ['inbox', 'flagged', 'newsletters', 'sent'];
 
 /** Непрочитанные в меню — у «Входящих», «Рассылок» и «Спама». */
 const COUNTED: Partial<Record<FolderId, string>> = { inbox: 'inbox', newsletters: 'newsletters', spam: 'junk' };
@@ -78,9 +77,21 @@ export default function App() {
   const [lockKey, setLockKey] = useState(0);
   const [pinFlow, setPinFlow] = useState<PinMode | null>(null);
   const [ready, setReady] = useState(false);
-  // Сколько ящиков подключено: от этого — что показывать в пустой папке.
-  const [accounts, setAccounts] = useState(0);
+  // Подключённые ящики: сколько их — от этого, что показывать в пустой папке; их значки — внизу меню.
+  const [boxes, setBoxes] = useState<AccountView[]>([]);
+  const [boxesLoaded, setBoxesLoaded] = useState(false);
+  const accounts = boxes.length;
   const [accountsRev, setAccountsRev] = useState(0);
+  const avatars = useAvatars(boxes);
+  // Какой ящик показан (переключатель внизу слева): номер ящика или null — все вместе. Настройка устройства;
+  // пока ящики не загрузились, ей верим, а ящика уже нет (отключили на другом устройстве) — снова все.
+  const [scopeRaw, setScopeRaw] = useState<string | null>(() => stored('yashik.scope', '') || null);
+  const scope = scopeRaw && (!boxesLoaded || boxes.some((b) => b.id === scopeRaw)) ? scopeRaw : null;
+  // Свои папки ящиков — раскрывающимся списком под «Папками» в меню слева; treeRev — перечитать (создали папку).
+  const [tree, setTree] = useState<BoxFolder[]>([]);
+  const [treeRev, setTreeRev] = useState(0);
+  const [treeOpen, setTreeOpen] = useState(() => stored('yashik.tree', '1') === '1');
+  const [creating, setCreating] = useState(false);
   // Загрузка писем: состояние и счётчик её событий (по нему списки перечитываются), непрочитанные по папкам.
   const [mail, setMail] = useState<MailStatus | null>(null);
   const [mailRev, setMailRev] = useState(0);
@@ -186,7 +197,10 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     api.accounts().then(
-      (list) => setAccounts(list.length),
+      (list) => {
+        setBoxes(list);
+        setBoxesLoaded(true);
+      },
       () => undefined,
     );
   }, [ready, synced, accountsRev]);
@@ -208,8 +222,16 @@ export default function App() {
 
   useEffect(() => {
     if (!ready) return;
-    api.unread().then(setUnread, () => undefined);
-  }, [ready, synced, accountsRev, mailRev, apart, listRev, countRev]);
+    api.unread(scope).then(setUnread, () => undefined);
+  }, [ready, synced, accountsRev, mailRev, apart, listRev, countRev, scope]);
+
+  useEffect(() => {
+    if (!ready || !wide || !accounts) {
+      setTree([]);
+      return;
+    }
+    api.boxFolders().then(setTree, () => undefined);
+  }, [ready, wide, accounts, synced, mailRev, treeRev]);
 
   useEffect(() => {
     if (ready) api.listsGet().then(setApart, () => undefined);
@@ -301,10 +323,31 @@ export default function App() {
     goTop({ name: 'settings' });
     window.setTimeout(() => document.getElementById('accounts')?.scrollIntoView({ block: 'start' }), 50);
   };
-  /** Новое письмо — от первого ящика; пока ящиков нет, писать не с чего. */
+  /**
+   * Показать один ящик или все вместе. Письмо, открытое рядом со списком, закрывается (оно может быть из
+   * другого ящика), папка чужого ящика сменяется «Входящими».
+   */
+  const changeScope = (id: string | null) => {
+    setScopeRaw(id);
+    store('yashik.scope', id ?? '');
+    setPeek(null);
+    if (id && route.name === 'box' && route.account !== id) goTop(INBOX);
+  };
+  const toggleTree = () => {
+    store('yashik.tree', treeOpen ? '0' : '1');
+    setTreeOpen(!treeOpen);
+  };
+  /** Своя папка создана: список папок перечитывается, папка открывается. */
+  const folderMade = (account: string, name: string, title: string) => {
+    setCreating(false);
+    setTreeRev((n) => n + 1);
+    setToast(`Папка «${title}» создана`);
+    goTop({ name: 'box', account, folder: name, title });
+  };
+  /** Новое письмо — от показанного ящика, а если показаны все — от первого; пока ящиков нет, писать не с чего. */
   const write = () => {
     if (!accounts) return setToast('Сначала подключите ящик: Настройки → Ящики');
-    api.composeNew().then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)));
+    api.composeNew(scope).then((draft) => nav.go({ name: 'compose', draft }), (e) => setToast(message(e)));
   };
   // Клавиши на компьютере: C — написать, ? — подсказка «Клавиши» (кроме экрана нового письма и входа).
   const [keysOpen, setKeysOpen] = useState(false);
@@ -365,10 +408,34 @@ export default function App() {
     if (action === 'flag' || action === 'unflag') setPaneRev((n) => n + 1);
     else if (action !== 'read') setPeek(null);
   };
-  const paneProps = paned ? { openId: peek, changed: listRev, onActed: acted } : { onActed: acted };
+  // Списку писем: какой ящик показан, письмо рядом со списком и что делать после действий в списке.
+  const listProps = { scope, onActed: acted, ...(paned ? { openId: peek, changed: listRev } : {}) };
   // Меню и нижняя панель подсвечивают раздел, из которого открыли письмо.
   const base = route.name === 'letter' || route.name === 'compose' ? (history[0] ?? INBOX) : route;
   const showFab = !wide && (route.name === 'folder' || route.name === 'folders' || route.name === 'box');
+
+  /** Пункт меню слева; непрочитанные — у «Входящих», «Рассылок» и «Спама». */
+  const navItem = (r: Route, label: string, icon: string, count = 0) => {
+    const on = same(base, r);
+    return (
+      <button key={label} type="button" className={`navitem${on ? ' on' : ''}`} aria-current={on ? 'page' : undefined} onClick={() => goTop(r)}>
+        <Icon name={icon} />
+        <span>{label}</span>
+        {count > 0 && <span className="navcount num">{count > 999 ? '999+' : count}</span>}
+      </button>
+    );
+  };
+  const navFolder = (f: { id: FolderId; label: string; icon: string }) => {
+    const key = COUNTED[f.id];
+    return navItem({ name: 'folder', id: f.id }, f.label, f.icon, key ? unread[key] ?? 0 : 0);
+  };
+  // Свои папки показанного ящика (или всех) — по ящикам, в том порядке, в каком их отдало ядро.
+  const treeGroups: [string, BoxFolder[]][] = [];
+  for (const b of tree.filter((x) => !scope || x.account === scope)) {
+    const g = treeGroups.find(([email]) => email === b.email);
+    if (g) g[1].push(b);
+    else treeGroups.push([b.email, [b]]);
+  }
 
   let body;
   if (!ready) body = <p className="muted">Открываю…</p>;
@@ -395,13 +462,18 @@ export default function App() {
     body = (
       <Folders
         wide={wide}
-        accounts={accounts}
+        boxes={boxes}
+        avatars={avatars}
+        scope={scope}
+        onScope={changeScope}
         synced={synced}
         mailRev={mailRev}
+        rev={treeRev}
         apart={apart}
         unread={unread}
         onOpen={(id) => nav.go({ name: 'folder', id })}
         onOpenBox={(account, folder, title) => nav.go({ name: 'box', account, folder, title })}
+        onNew={() => setCreating(true)}
       />
     );
   else if (route.name === 'letter')
@@ -433,10 +505,11 @@ export default function App() {
         mail={mail}
         mailRev={mailRev}
         onConnect={connect}
-        onBack={() => (history.length ? nav.back() : goTop({ name: 'folders' }))}
+        // На компьютере свои папки — в меню слева, «Назад» не нужен.
+        onBack={wide ? undefined : () => (history.length ? nav.back() : goTop({ name: 'folders' }))}
         onOpen={open}
         toast={setToast}
-        {...paneProps}
+        {...listProps}
       />
     );
   else {
@@ -459,7 +532,7 @@ export default function App() {
         onOpen={open}
         onFolder={(f) => nav.go({ name: 'folder', id: f })}
         toast={setToast}
-        {...paneProps}
+        {...listProps}
       />
     );
   }
@@ -473,18 +546,58 @@ export default function App() {
             <Icon name="pen" stroke={2} />
             <span>Написать</span>
           </button>
-          {menu(apart).map((m) => {
-            const on = same(base, m.route);
-            const key = m.route.name === 'folder' ? COUNTED[m.route.id] : undefined;
-            const count = key ? unread[key] ?? 0 : 0;
-            return (
-              <button key={m.label} type="button" className={`navitem${on ? ' on' : ''}`} aria-current={on ? 'page' : undefined} onClick={() => goTop(m.route)}>
-                <Icon name={m.icon} />
-                <span>{m.label}</span>
-                {count > 0 && <span className="navcount num">{count > 999 ? '999+' : count}</span>}
-              </button>
-            );
-          })}
+          <nav className="side-scroll" aria-label="Папки">
+          {shownFolders(apart)
+            .filter((f) => UPPER.includes(f.id))
+            .map(navFolder)}
+          <button type="button" className="navitem tree-head" aria-expanded={treeOpen} onClick={toggleTree}>
+            <Icon name="folder" />
+            <span>Папки</span>
+            <Icon name={treeOpen ? 'up' : 'down'} size={16} stroke={2} style={{ color: 'var(--ink3)' }} />
+          </button>
+          {treeOpen && (
+            <div className="tree" role="group" aria-label="Папки ящиков">
+              {treeGroups.map(([email, items]) => (
+                <Fragment key={email}>
+                  {treeGroups.length > 1 && <p className="tree-box">{email}</p>}
+                  {items.map((b) => {
+                    const on = base.name === 'box' && base.account === b.account && base.folder === b.name;
+                    return (
+                      <button
+                        key={`${b.account}/${b.name}`}
+                        type="button"
+                        className={`navitem sub${on ? ' on' : ''}`}
+                        aria-current={on ? 'page' : undefined}
+                        title={b.title}
+                        onClick={() => goTop({ name: 'box', account: b.account, folder: b.name, title: b.title })}
+                      >
+                        <Icon name={b.title === 'Отложенные' ? 'clock' : 'folder'} size={18} />
+                        <span>{b.title}</span>
+                        {b.unread > 0 && <span className="navcount num">{b.unread > 999 ? '999+' : b.unread}</span>}
+                      </button>
+                    );
+                  })}
+                </Fragment>
+              ))}
+              {accounts > 0 ? (
+                <button type="button" className="navitem sub tree-add" onClick={() => setCreating(true)}>
+                  <Icon name="plus" size={18} stroke={2} />
+                  <span>Новая папка</span>
+                </button>
+              ) : (
+                <p className="tree-box">Появятся, когда подключите ящик</p>
+              )}
+            </div>
+          )}
+          {shownFolders(apart)
+            .filter((f) => !UPPER.includes(f.id))
+            .map(navFolder)}
+          </nav>
+          {/* Внизу всегда на виду: настройки и какой ящик показан. */}
+          <div className="side-foot">
+            {navItem({ name: 'settings' }, 'Настройки', 'settings')}
+            {accounts > 0 && <ScopeSwitch accounts={boxes} avatars={avatars} scope={scope} onScope={changeScope} onAdd={connect} />}
+          </div>
         </aside>
       )}
       {paned ? (
@@ -547,6 +660,7 @@ export default function App() {
         </nav>
       )}
       {keysOpen && !locked && <Keys onClose={() => setKeysOpen(false)} />}
+      {creating && !locked && <NewFolder accounts={boxes} scope={scope} onClose={() => setCreating(false)} onDone={folderMade} />}
       {locked && lock && <LockScreen key={lockKey} status={lock} api={api} names={{ name: NAME, nameAcc: NAME_ACC }} onUnlocked={onUnlocked} />}
       {pinFlow && !locked && (
         <PinFlow

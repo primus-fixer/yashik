@@ -22,6 +22,14 @@ export function providerOf(email: string): Provider {
   return 'other';
 }
 
+/** Подсказка в поле «Адрес» — логин и домен выбранной службы. */
+export const ADDRESS_HINT: Record<Provider, string> = {
+  yandex: 'login@yandex.ru',
+  gmail: 'login@gmail.com',
+  mailru: 'login@mail.ru',
+  other: 'login@company.ru',
+};
+
 /** Где взять пароль приложения — подсказка под выбором службы. */
 export const PASSWORD_HINT: Record<Provider, string> = {
   yandex:

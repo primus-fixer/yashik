@@ -1,12 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <!-- «Ящик»: письмо опускается в почтовый ящик с замком. Общий стиль значков — в kit, docs/design.md («Значок приложения»). -->
+  <!-- «Ящик»: письмо просунуто в щель почтового ящика (купол, щель, дверца с замком). Общий стиль значков — в kit, docs/design.md («Значок приложения»). -->
+  <defs>
+    <!-- Ниже середины щели письмо уже внутри ящика. -->
+    <clipPath id="outside"><rect width="1024" height="536"/></clipPath>
+  </defs>
   <rect width="1024" height="1024" rx="224" fill="#15232D"/>
-  <rect x="362" y="196" width="300" height="320" rx="28" fill="#F2A25C"/>
-  <path d="M392 236 L512 330 L632 236" fill="none" stroke="#C26F24" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M276 470 H748 A56 56 0 0 1 804 526 V782 A64 64 0 0 1 740 846 H284 A64 64 0 0 1 220 782 V526 A56 56 0 0 1 276 470 Z" fill="#E7EEF1"/>
-  <path d="M276 470 H748 A56 56 0 0 1 804 526 V560 H220 V526 A56 56 0 0 1 276 470 Z" fill="#B4C2CA"/>
-  <rect x="332" y="500" width="360" height="34" rx="17" fill="#15232D"/>
-  <rect x="362" y="430" width="300" height="86" fill="#F2A25C"/>
-  <circle cx="512" cy="676" r="30" fill="#3F4F5A"/>
-  <rect x="498" y="690" width="28" height="70" rx="14" fill="#3F4F5A"/>
+  <path d="M276 360 A236 160 0 0 1 748 360 V770 A64 64 0 0 1 684 834 H340 A64 64 0 0 1 276 770 Z" fill="#E7EEF1"/>
+  <path d="M276 392 V360 A236 160 0 0 1 748 360 V392 Z" fill="#B4C2CA"/>
+  <g clip-path="url(#outside)">
+    <g transform="rotate(-9 512 430)">
+      <rect x="370" y="318" width="284" height="214" rx="22" fill="#F2A25C"/>
+      <path d="M400 350 L512 432 L624 350" fill="none" stroke="#C26F24" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+  <rect x="340" y="520" width="344" height="32" rx="16" fill="#15232D"/>
+  <rect x="340" y="610" width="344" height="164" rx="26" fill="none" stroke="#93A3AD" stroke-width="18"/>
+  <circle cx="512" cy="672" r="22" fill="#3F4F5A"/>
+  <rect x="502" y="682" width="20" height="46" rx="10" fill="#3F4F5A"/>
 </svg>
