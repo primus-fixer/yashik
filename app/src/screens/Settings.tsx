@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { SCHEMES, type ThemeMode } from '@primus-fixer/kit/ui';
-import type { Nav } from '../App';
+import type { Nav, Reading } from '../App';
 import { api, inApp, isMobileApp, message, type About } from '../api';
 import Keys from './Keys';
 import { Cut, Icon, NAME, Seg } from '../ui';
@@ -36,6 +36,9 @@ type Props = {
   /** Рассылки отдельно от личных писем. */
   apart: boolean;
   onApart: (apart: boolean) => void;
+  /** Где открывается письмо на компьютере: поверх списка или рядом с ним. */
+  reading: Reading;
+  onReading: (r: Reading) => void;
 };
 
 const METHOD: Record<string, string> = {
@@ -46,7 +49,7 @@ const METHOD: Record<string, string> = {
 };
 
 /** Настройки — один экран из разделов под катом. */
-export default function Settings({ scheme, setScheme, mode, setMode, nav, security, onSynced, synced, onAccounts, accounts, apart, onApart }: Props) {
+export default function Settings({ scheme, setScheme, mode, setMode, nav, security, onSynced, synced, onAccounts, accounts, apart, onApart, reading, onReading }: Props) {
   const [about, setAbout] = useState<About | null>(null);
   const dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
 
@@ -77,7 +80,7 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
 
       <ClaudeSection toast={nav.toast} synced={synced} />
 
-      <Cut id="look" title="Вид" hint={`${SCHEMES[scheme]?.name ?? ''}, ${mode === 'dark' ? 'тёмная' : mode === 'light' ? 'светлая' : 'как в системе'}`}>
+      <Cut id="look" title="Вид" hint={`${SCHEMES[scheme]?.name ?? ''}, ${mode === 'dark' ? 'тёмная' : mode === 'light' ? 'светлая' : 'как в системе'}${!isMobileApp && reading === 'side' ? ', письмо рядом' : ''}`}>
         <div className="schemes" role="group" aria-label="Расцветка">
           {Object.entries(SCHEMES).map(([id, s]) => {
             const t = dark ? s.dark : s.light;
@@ -101,6 +104,27 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
           ]}
           onChange={setMode}
         />
+        {!isMobileApp && (
+          <div className="stack-s">
+            <p className="small">Письмо открывается</p>
+            <Seg
+              cols
+              small
+              label="Письмо открывается"
+              value={reading}
+              options={[
+                ['over', 'Поверх списка'],
+                ['side', 'Рядом со списком'],
+              ]}
+              onChange={onReading}
+            />
+            <p className="small muted">
+              {reading === 'side'
+                ? 'Список писем слева, открытое письмо справа. В узком окне письмо всё равно открывается поверх списка.'
+                : 'Письмо открывается вместо списка, к списку — кнопкой «Назад».'}
+            </p>
+          </div>
+        )}
         {!isMobileApp && (
           <button type="button" className="link-btn" onClick={() => setKeys(true)}>
             <Icon name="keyboard" size={18} /> Клавиши — что можно делать с клавиатуры

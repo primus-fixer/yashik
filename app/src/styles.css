@@ -669,6 +669,58 @@ select.chip {
   }
 }
 
+/* Письмо рядом со списком: список слева (не шире 460), письмо справа; у каждой половины своя прокрутка.
+   Открытое письмо в списке — серым фоном и полосой цвета слева. */
+
+.main.split {
+  display: grid;
+  grid-template-columns: clamp(320px, 38%, 460px) minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.split-list,
+.split-letter {
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.split-list {
+  border-right: 1px solid var(--line);
+}
+
+.split-letter:focus {
+  outline: none;
+}
+
+.app.wide .split-list > .inner {
+  max-width: none;
+  padding: 32px 20px 64px;
+}
+
+.app.wide .split-letter > .inner {
+  max-width: 880px;
+  padding: 32px 32px 64px;
+}
+
+.empty.split-empty {
+  box-sizing: border-box;
+  justify-content: center;
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 32px;
+}
+
+.mail-row.open {
+  background: var(--inset);
+  box-shadow: inset 3px 0 0 var(--own);
+}
+
+.mail-row.open.selected {
+  background: var(--ownBg);
+}
+
 /* Полоса стоит на месте строки «Проверено…» и прилегает к списку (отрицательный отступ съедает зазор
    столбца); при прокрутке остаётся сверху. Линия снизу — тенью: у списка своя линия сверху, они совпадают. */
 
@@ -827,7 +879,9 @@ kbd {
   .menu,
   .letter-list,
   .letter-setup,
-  .sheet-back {
+  .sheet-back,
+  .split-list,
+  .split-empty {
     display: none !important;
   }
 
@@ -836,6 +890,7 @@ kbd {
   #root,
   .app,
   .main,
+  .split-letter,
   .inner {
     display: block !important;
     height: auto !important;

@@ -343,6 +343,8 @@ export const demo: Api = {
       sample().find((x) => x.id === id) ??
       (e && { id: e.id, account: '', folder: e.role, uid: e.id, date: Math.floor(Date.now() / 1000 - e.hours * 3600), who: e.who, subject: e.subject, flags: { seen: true, flagged: false, answered: false }, attachments: false, snippet: e.text, count: 3 });
     if (!r) throw 'Письма нет';
+    // Открытое письмо прочитано — и в списке тоже.
+    if (SAMPLE[id - 1]) SAMPLE[id - 1][4] = true;
     const html =
       id === 1
         ? `<p>Добрый день!</p><p>Во вложении — <b>отчёт за ноябрь</b>. Итоги — в таблице:</p><table border="1" cellpadding="6"><tr><td>Выручка</td><td>1,2 млн</td></tr></table>${images ? '<img src="https://placehold.co/240x60/png" alt="">' : ''}<p>С уважением,<br>Андрей</p>`
@@ -593,7 +595,10 @@ export const demo: Api = {
     throw 'В демо вложения не открываются — в приложении откроется программа компьютера.';
   },
   letterSave: async () => 'Загрузки/Письмо.eml (демо)',
-  letterFlag: async (_id, flag, on) => ({ seen: true, flagged: flag === 'flagged' ? on : false, answered: false }),
+  letterFlag: async (id, flag, on) => {
+    if (flag === 'flagged') void (on ? flaggedIds.add(id) : flaggedIds.delete(id));
+    return { seen: true, flagged: flaggedIds.has(id), answered: false };
+  },
   composeNew: async () => {
     const d = blank();
     const sig = demoSignatures[d.account] ?? '';
