@@ -3,7 +3,7 @@ import { SCHEMES, store, type ThemeMode } from '@primus-fixer/kit/ui';
 import type { Nav, Reading } from '../App';
 import { api, inApp, isMobileApp, message, type About } from '../api';
 import Keys from './Keys';
-import { IMAGES_KEY, picturesMode, type Pictures } from './Letter';
+import { IMAGES_KEY, LOOK_KEY, letterLook, picturesMode, type Look, type Pictures } from './Letter';
 import { Cut, Icon, NAME, Seg } from '../ui';
 import AccountsSection from './Accounts';
 import CloudSection from './Cloud';
@@ -66,6 +66,12 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
   const setPictures = (p: Pictures) => {
     store(IMAGES_KEY, p);
     setPicturesState(p);
+  };
+  // Письма с оформлением в тёмной теме — тёмные или как прислали (настройка устройства).
+  const [look, setLookState] = useState<Look>(letterLook);
+  const setLook = (v: Look) => {
+    store(LOOK_KEY, v);
+    setLookState(v);
   };
 
   return (
@@ -152,6 +158,25 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
             {pictures === 'auto'
               ? 'По картинкам отправитель узнаёт, что письмо открыли. В «Спаме» они всё равно — только по кнопке «Показать картинки».'
               : 'По картинкам отправитель узнаёт, что письмо открыли: они загрузятся, только когда нажмёте «Показать картинки» в письме.'}
+          </p>
+        </div>
+        <div className="stack-s">
+          <p className="small">Письма в тёмной теме</p>
+          <Seg
+            cols
+            small
+            label="Письма в тёмной теме"
+            value={look}
+            options={[
+              ['dark', 'Тёмные'],
+              ['light', 'Как прислали'],
+            ]}
+            onChange={setLook}
+          />
+          <p className="small muted">
+            {look === 'dark'
+              ? 'Письмо с оформлением перекрашивается в тёмные цвета, картинки — как есть, чуть приглушённые; письмо, оформленное тёмным, остаётся как есть. У одного письма — «Ещё» → «Показать как прислали».'
+              : 'Письмо с оформлением — на белом, как его оформил отправитель: в тёмной теме оно ярче остального экрана.'}
           </p>
         </div>
         {!isMobileApp && (

@@ -3,8 +3,8 @@
 
 use crate::{err, AppState, Res};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use yashik_core::account::{self, Account, Provider};
@@ -156,9 +156,10 @@ pub fn mail_page(app: tauri::AppHandle, provider: Provider, page: String) -> Res
 /// Как часто загружать письма, пока приложение открыто. О новых письмах во «Входящих» серверы с IMAP IDLE
 /// сообщают сразу — тогда загружаются «Входящие» этого ящика, не дожидаясь проверки.
 const EVERY: Duration = Duration::from_secs(300);
-/// Пока на окно смотрят, «Входящие» проверяются ещё и так часто — на случай, если сервер или сеть не дали
-/// узнать о новом письме сразу (IDLE).
-const WATCHED_EVERY: i64 = 90;
+/// Пока на окно смотрят, «Входящие» ящика без живого IDLE (сервер его не умеет, соединение оборвалось и ещё
+/// не восстановлено) проверяются ещё и так часто. С живым IDLE — нет: о новом письме сервер сообщает сам, а
+/// каждая проверка — ещё одно соединение (у Яндекса их число ограничено: «problems with connection»).
+const WATCHED_EVERY: i64 = 120;
 
 /// Загрузка писем: при запуске, раз в 5 минут, после подключения ящика и по кнопке. Действия с письмами
 /// (отметки, удаление, черновики, отправка без связи) уходят на сервер отдельным быстрым проходом очереди.
@@ -170,6 +171,8 @@ pub struct Mail {
     inbox_wake: tokio::sync::Notify,
     /// Ящики подключили, отключили или изменили — наблюдателям IDLE пересчитаться.
     accounts: tokio::sync::Notify,
+    /// Ящики, у которых IDLE сейчас ждёт новостей: их «Входящие» чаще проверять не нужно.
+    idling: Mutex<HashSet<String>>,
     status: Mutex<Status>,
 }
 
@@ -198,18 +201,36 @@ impl Mail {
             inbox: Mutex::new(Vec::new()),
             inbox_wake: tokio::sync::Notify::new(),
             accounts: tokio::sync::Notify::new(),
+            idling: Mutex::new(HashSet::new()),
             status: Mutex::new(Status::default()),
         }
     }
 
-    /// Проверить «Входящие» всех ящиков (на окно смотрят — проверка чаще).
-    fn all_inboxes(&self, accounts: &[String]) {
+    /// IDLE ящика начал ждать новостей (`true`) или его соединения больше нет.
+    fn idle_state(&self, account: &str, up: bool) {
+        let mut set = self.idling.lock().unwrap_or_else(|e| e.into_inner());
+        if up {
+            set.insert(account.to_string());
+        } else {
+            set.remove(account);
+        }
+    }
+
+    fn idling(&self, account: &str) -> bool {
+        self.idling.lock().unwrap_or_else(|e| e.into_inner()).contains(account)
+    }
+
+    /// Проверить «Входящие» ящиков без живого IDLE (на окно смотрят — проверка чаще). Возвращает, есть ли такие.
+    fn quiet_inboxes(&self, accounts: &[String]) -> bool {
         let mut list = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        for a in accounts {
+        let mut any = false;
+        for a in accounts.iter().filter(|a| !self.idling(a)) {
+            any = true;
             if !list.contains(a) {
                 list.push(a.clone());
             }
         }
+        any
     }
 
     /// Во «Входящих» ящика новое (сообщил сервер) — загрузить их.
@@ -275,7 +296,7 @@ pub fn start(app: AppHandle) {
             }
             let mail = app.state::<Mail>();
             // Проснуться к ближайшему сроку («отложить», «отправить позже»), но не реже, чем раз в 5 минут,
-            // а пока на окно смотрят, — раз в полторы минуты: проверить «Входящие».
+            // а пока на окно смотрят, — раз в 2 минуты: проверить «Входящие» ящиков без живого IDLE.
             let soon = app.state::<AppState>().store_bg().ok().and_then(|st| later::next_wake(&st));
             let every = EVERY.as_secs() as i64;
             let watched = crate::background::watched(&app);
@@ -290,8 +311,11 @@ pub fn start(app: AppHandle) {
                         Next::Full
                     } else if crate::background::watched(&app) && now() - last_inbox >= WATCHED_EVERY {
                         let ids: Vec<String> = app.state::<AppState>().store_bg().map(|st| st.list::<Account>(account::KIND).unwrap_or_default().iter().map(|a| account::id_of(&a.email)).collect()).unwrap_or_default();
-                        mail.all_inboxes(&ids);
-                        Next::Inbox
+                        if mail.quiet_inboxes(&ids) {
+                            Next::Inbox
+                        } else {
+                            Next::Jobs
+                        }
                     } else {
                         Next::Jobs
                     }
@@ -301,8 +325,10 @@ pub fn start(app: AppHandle) {
     });
 }
 
-/// Загрузить «Входящие» ящиков, о которых сообщил сервер, — и уведомить о новых письмах.
+/// Загрузить «Входящие» ящиков, о которых сообщил сервер, — и уведомить о новых письмах. Сначала короткая
+/// пауза: новости приходят пачкой (письмо и тут же его отметки) — загрузка одна.
 async fn run_inbox(app: &AppHandle) {
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let mail = app.state::<Mail>();
     let ids: Vec<String> = std::mem::take(&mut *mail.inbox.lock().unwrap_or_else(|e| e.into_inner()));
     let state = app.state::<AppState>();
@@ -336,6 +362,7 @@ fn idle_start(app: AppHandle) {
                     let keep = accounts.iter().any(|a| account::id_of(&a.email) == *id && a == was);
                     if !keep {
                         handle.abort();
+                        app.state::<Mail>().idle_state(id, false);
                     }
                     keep
                 });
@@ -355,38 +382,46 @@ fn idle_start(app: AppHandle) {
     });
 }
 
-/// Наблюдатель ящика: держит соединение с «Входящими» и будит загрузку, когда сервер сообщает о новом.
-/// Нет связи — пробует снова, всё реже (до 10 минут); сервер не пустил — ждёт полчаса (ошибку покажет
-/// обычная проверка почты); сервер без IDLE — наблюдателя нет.
+/// Наблюдатель ящика: держит соединение с «Входящими» и будит загрузку, когда сервер сообщает о новом
+/// письме. Соединение оборвалось после долгой работы (роутер, сон компьютера, сервер) — снова через
+/// 30 секунд; не соединяется вовсе — всё реже, до 10 минут; сервер не пустил — ждёт полчаса (ошибку покажет
+/// обычная проверка почты); сервер без IDLE — наблюдателя нет. Пока соединения нет, «Входящие» проверяются
+/// по расписанию, а то, что пришло за время обрыва, загружается, как только ожидание началось снова.
 async fn idle_watch(app: AppHandle, account: Account) {
+    use yashik_core::idle::{self, Event, Watch};
     let id = account::id_of(&account.email);
     let mut pause = Duration::from_secs(30);
-    let mut broken = false;
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
-        let wake = {
+        let on = {
             let app = app.clone();
             let id = id.clone();
-            move || app.state::<Mail>().inbox(&id)
-        };
-        // Соединение рвалось — то, что пришло за это время, загрузить сейчас.
-        if broken {
-            app.state::<Mail>().inbox(&id);
-        }
-        let started = std::time::Instant::now();
-        match yashik_core::idle::watch(&account, &wake).await {
-            Ok(yashik_core::idle::Watch::Again) => {
-                pause = Duration::from_secs(30);
-                broken = false;
+            let broken = broken.clone();
+            move |e: Event| {
+                let mail = app.state::<Mail>();
+                match e {
+                    Event::Ready => {
+                        mail.idle_state(&id, true);
+                        if broken.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            mail.inbox(&id);
+                        }
+                    }
+                    Event::Changed => mail.inbox(&id),
+                }
             }
-            Ok(yashik_core::idle::Watch::Unsupported) => return,
+        };
+        let started = std::time::Instant::now();
+        let result = idle::watch(&account, &on).await;
+        app.state::<Mail>().idle_state(&id, false);
+        match result {
+            Ok(Watch::Again) => pause = Duration::from_secs(30),
+            Ok(Watch::Unsupported) => return,
             Err(yashik_core::imap::Error::Login(_)) => tokio::time::sleep(Duration::from_secs(30 * 60)).await,
             Err(_) => {
-                broken = true;
-                // Оборвалось после долгой работы (роутер, сон компьютера, сервер) — сразу снова;
-                // не соединяется вовсе — всё реже, до 10 минут.
+                broken.store(true, std::sync::atomic::Ordering::SeqCst);
                 if started.elapsed() >= Duration::from_secs(120) {
                     pause = Duration::from_secs(30);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(pause).await;
                 } else {
                     tokio::time::sleep(pause).await;
                     pause = (pause * 2).min(Duration::from_secs(600));
@@ -455,20 +490,20 @@ async fn run(app: &AppHandle, full: bool) -> bool {
     // Очередь — у ящиков, где в ней что-то есть.
     let busy: Vec<String> = state.store_bg().ok().and_then(|st| queue::accounts(st.conn()).ok()).unwrap_or_default();
     let mut refused = Vec::new();
-    let mut touched: Vec<(&Account, Vec<String>)> = Vec::new();
+    let mut touched: Vec<(&Account, Vec<String>, bool)> = Vec::new();
     for a in accounts.iter().filter(|a| busy.contains(&account::id_of(&a.email))) {
         if let Ok(ran) = queue::run_account(&store, a).await {
             refused.extend(ran.refused);
             if !ran.folders.is_empty() {
-                touched.push((a, ran.folders));
+                touched.push((a, ran.folders, ran.synced));
             }
         }
     }
     if !full {
-        // Действия дошли до сервера — перечитать папки, куда легли письма: отправленное сразу видно
-        // в «Отправленных», перенесённое — в папке, удалённое — в «Корзине».
+        // Действия дошли до сервера — папки, куда легли письма, перечитаны тем же соединением (отправленное
+        // сразу видно в «Отправленных», перенесённое — в папке, удалённое — в «Корзине»); не вышло — отдельно.
         let quiet = |_p: mailsync::Progress| {};
-        for (a, folders) in &touched {
+        for (a, folders, _) in touched.iter().filter(|t| !t.2) {
             let _ = mailsync::sync_folders(&store, a, folders, &quiet).await;
         }
         let w = waiting();

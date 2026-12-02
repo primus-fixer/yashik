@@ -79,13 +79,27 @@ pub struct Stats {
     pub skipped: usize,
 }
 
-/// Загрузить ящик: вход, папки, заголовки писем каждой папки, потом письма целиком — по настройке.
+/// Через сколько повторить загрузку, если сервер оборвал соединение посреди неё.
+const AGAIN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Загрузить ящик: вход, папки, заголовки писем каждой папки, потом письма целиком — по настройке. Сервер
+/// оборвал соединение посреди загрузки (Яндекс так делает, когда соединений с ящиком много) — ещё раз новым
+/// соединением через несколько секунд: загруженные папки при этом проходят быстро (CONDSTORE — пропускаются).
 pub async fn sync_account(store: &Mutex<Store>, account: &Account, opts: &Options, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<Stats, Error> {
-    let client = imap::connect(&account.imap, imap::mozilla_roots()).await?;
-    let mut session = imap::login(client, account, &account.imap).await?;
-    let result = sync_session(&mut session, store, account, opts, progress).await;
-    let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
-    result
+    let mut again = true;
+    loop {
+        let client = imap::connect(&account.imap, imap::mozilla_roots()).await?;
+        let mut session = imap::login(client, account, &account.imap).await?;
+        let result = sync_session(&mut session, store, account, opts, progress).await;
+        let _ = tokio::time::timeout(imap::WAIT, session.logout()).await;
+        match result {
+            Err(Error::Network(_)) if again => {
+                again = false;
+                tokio::time::sleep(AGAIN).await;
+            }
+            r => return r,
+        }
+    }
 }
 
 pub(crate) async fn sync_session<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -202,7 +216,7 @@ async fn prefetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         folders.dedup();
         for folder in folders {
             let items: Vec<&maildb::Wanted> = wanted.iter().filter(|w| w.folder == folder).collect();
-            timed(server, session.examine(folder), |e| Error::Other(format!("{}: папка «{folder}» не открылась ({e})", server.host))).await?;
+            timed(server, session.examine(folder), imap::step_failed(server, format!("папка «{folder}» не открылась"))).await?;
             let mut i = 0;
             while i < items.len() {
                 // Пачка: до 50 писем и до 16 МБ (одно большое письмо — отдельной пачкой).
@@ -218,10 +232,7 @@ async fn prefetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                     tried.insert(w.id);
                 }
                 let set = uid_set(&chunk.iter().map(|w| w.uid).collect::<Vec<_>>());
-                let fetches = timed(server, async { session.uid_fetch(&set, "(UID BODY.PEEK[])").await?.try_collect::<Vec<_>>().await }, |e| {
-                    Error::Other(format!("{}: письма папки «{folder}» не загрузились ({e})", server.host))
-                })
-                .await?;
+                let fetches = timed(server, async { session.uid_fetch(&set, "(UID BODY.PEEK[])").await?.try_collect::<Vec<_>>().await }, imap::step_failed(server, format!("письма папки «{folder}» не загрузились"))).await?;
                 let bodies: Vec<(i64, Vec<u8>)> = fetches
                     .iter()
                     .filter_map(|f| {
@@ -351,8 +362,7 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<(), Error> {
     let server = &account.imap;
-    let failed = |e: async_imap::error::Error| Error::Other(format!("{}: папка «{}» не открылась ({e})", server.host, folder.title));
-    let mailbox = timed(server, session.examine(&folder.name), failed).await?;
+    let mailbox = timed(server, session.examine(&folder.name), imap::step_failed(server, format!("папка «{}» не открылась", folder.title))).await?;
     let validity = mailbox.uid_validity.unwrap_or(0);
     if with_db(store, |db| maildb::uidvalidity(db, id, &folder.name))? != Some(validity) {
         with_db(store, |db| maildb::reset_folder(db, id, &folder.name, validity))?;
@@ -366,9 +376,11 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         }
         Scan::Flags(since) => {
             // Только письма, у которых что-то изменилось с прошлой проверки (CHANGEDSINCE).
-            let fetches = timed(server, async { session.uid_fetch("1:*", format!("(UID FLAGS) (CHANGEDSINCE {since})")).await?.try_collect::<Vec<_>>().await }, |e| {
-                Error::Other(format!("{}: не удалось прочитать папку «{}» ({e})", server.host, folder.title))
-            })
+            let fetches = timed(
+                server,
+                async { session.uid_fetch("1:*", format!("(UID FLAGS) (CHANGEDSINCE {since})")).await?.try_collect::<Vec<_>>().await },
+                imap::step_failed(server, format!("не удалось прочитать папку «{}»", folder.title)),
+            )
             .await?;
             let mut changed = Vec::new();
             let mut gone = Vec::new();
@@ -400,10 +412,7 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let on_server: HashMap<u32, Flags> = if mailbox.exists == 0 {
         HashMap::new()
     } else {
-        let fetches = timed(server, async { session.uid_fetch("1:*", "(UID FLAGS)").await?.try_collect::<Vec<_>>().await }, |e| {
-            Error::Other(format!("{}: не удалось прочитать папку «{}» ({e})", server.host, folder.title))
-        })
-        .await?;
+        let fetches = timed(server, async { session.uid_fetch("1:*", "(UID FLAGS)").await?.try_collect::<Vec<_>>().await }, imap::step_failed(server, format!("не удалось прочитать папку «{}»", folder.title))).await?;
         fetches
             .iter()
             .filter_map(|f| {
@@ -432,10 +441,7 @@ async fn sync_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let mut done = 0;
     for chunk in new.chunks(BATCH) {
         let set = uid_set(chunk);
-        let fetches = timed(server, async { session.uid_fetch(&set, FIELDS).await?.try_collect::<Vec<_>>().await }, |e| {
-            Error::Other(format!("{}: письма папки «{}» не загрузились ({e})", server.host, folder.title))
-        })
-        .await?;
+        let fetches = timed(server, async { session.uid_fetch(&set, FIELDS).await?.try_collect::<Vec<_>>().await }, imap::step_failed(server, format!("письма папки «{}» не загрузились", folder.title))).await?;
         let headers: Vec<Header> = fetches.iter().filter_map(header_of).filter(|h| !h.deleted).map(|h| h.header).collect();
         with_db(store, |db| maildb::save_messages(db, id, &folder.name, &headers))?;
         note_keys(store, account, folder, &headers);

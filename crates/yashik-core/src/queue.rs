@@ -398,6 +398,8 @@ pub struct Ran {
     /// Папки, куда действия положили письма (перенос, «Корзина», копия отправленного), — их стоит перечитать
     /// сразу, чтобы письмо было видно там, не дожидаясь проверки почты.
     pub folders: Vec<String>,
+    /// Эти папки уже перечитаны тем же соединением.
+    pub synced: bool,
 }
 
 /// Куда действие кладёт письмо на сервере.
@@ -467,6 +469,13 @@ where
             break Err(e);
         }
     };
+    // Папки, куда легли письма, — перечитать тем же соединением: отправленное сразу видно в «Отправленных»,
+    // перенесённое — в папке, и лишнего соединения с сервером нет (у Яндекса их число ограничено).
+    if let (Ok(()), Some(s)) = (&result, session.as_mut()) {
+        if !ran.folders.is_empty() {
+            ran.synced = crate::mailsync::folders_session(s, store, account, &ran.folders, &|_| {}).await.is_ok();
+        }
+    }
     if let Some(s) = session {
         remote::logout(s).await;
     }
@@ -716,8 +725,12 @@ pub(crate) mod tests {
             assert_eq!(waiting().letters, 1);
             let ran = run(&store, &account, connect, send).await.unwrap();
             assert_eq!((ran.done, ran.refused.len()), (3, 0), "отправка, копия, «отвечено»: {:?}", ran.refused);
-            // Перечитать стоит «Отправленные» — туда легла копия; отметка «отвечено» папок не меняет.
+            // Перечитать стоит «Отправленные» — туда легла копия; отметка «отвечено» папок не меняет. Папка
+            // перечитана тем же соединением: копия уже в списке «Отправленных» на устройстве.
             assert_eq!(ran.folders, ["Sent"]);
+            assert!(ran.synced);
+            let sent_here = maildb::list_filtered(store.lock().unwrap().conn(), &maildb::Place::Role(Role::Sent), "", &Default::default(), None, 50).unwrap();
+            assert!(sent_here.rows.iter().any(|r| r.subject == "Отчёт"), "копия отправленного — в «Отправленных» сразу");
             assert_eq!(delivered(&mail).iter().map(|l| l.subject.as_str()).collect::<Vec<_>>(), ["Отчёт"]);
             let mut s = connect().await.unwrap();
             assert!(remote::has_message_id(&mut s, &server, "Sent", &built.message_id).await.unwrap());

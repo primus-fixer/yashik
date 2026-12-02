@@ -29,6 +29,36 @@ export type Pictures = 'auto' | 'button';
 export const IMAGES_KEY = 'yashik.images';
 export const picturesMode = (): Pictures => (stored(IMAGES_KEY, 'auto') === 'button' ? 'button' : 'auto');
 
+/** Письма с оформлением в тёмной теме: «dark» — перекрашены в тёмные цвета (так по умолчанию), «light» — как
+ *  прислали, на белом. Настройка устройства. */
+export type Look = 'dark' | 'light';
+export const LOOK_KEY = 'yashik.look';
+export const letterLook = (): Look => (stored(LOOK_KEY, 'dark') === 'light' ? 'light' : 'dark');
+
+/** Тёмная ли тема сейчас: kit ставит её корню страницы (color-scheme). */
+const darkTheme = () => document.documentElement.style.colorScheme === 'dark';
+
+/**
+ * Письмо уже оформлено тёмным: самый большой элемент с цветом фона — тёмный и занимает не меньше трети письма.
+ * Перекрашивать такое — значит сделать его светлым.
+ */
+function darkDesign(d: Document): boolean {
+  const view = d.defaultView;
+  if (!view || !d.body) return false;
+  let area = 0;
+  let light = 1;
+  for (const el of Array.from(d.body.querySelectorAll<HTMLElement>('*')).slice(0, 600)) {
+    const m = /rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)/.exec(view.getComputedStyle(el).backgroundColor);
+    if (!m || (m[4] !== undefined && Number(m[4]) < 0.5)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height > area) {
+      area = r.width * r.height;
+      light = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+    }
+  }
+  return light < 0.4 && area > 0.33 * d.documentElement.scrollWidth * d.documentElement.scrollHeight;
+}
+
 const who = (p: Person) => p.name || p.addr;
 
 /** «Re: Re: Отчёт» → «Отчёт»: тема цепочки — без приставок ответа и пересылки. */
@@ -72,19 +102,31 @@ function Text({ text, onMenu }: { text: string; onMenu?: BodyMenu }) {
   );
 }
 
-/** HTML письма — в изолированной рамке: без скриптов, загрузки только картинок, если их разрешили. */
-function Html({ html, images, onMenu }: { html: string; images: boolean; onMenu?: BodyMenu }) {
+/**
+ * HTML письма — в изолированной рамке: без скриптов, загрузки только картинок, если их разрешили. `dark` —
+ * тёмная тема и письма в ней тёмные: письмо перекрашивается фильтром (светлое — тёмным, оттенки цветов те же),
+ * картинки — обратно, как есть, чуть приглушённые; письмо, оформленное тёмным, остаётся как есть, на тёмном.
+ * На печать — всегда как прислали.
+ */
+function Html({ html, images, dark, onMenu }: { html: string; images: boolean; dark: boolean; onMenu?: BodyMenu }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const menu = useRef(onMenu);
   menu.current = onMenu;
-  const doc = `<!doctype html><html><head><meta charset="utf-8">
+  const doc = `<!doctype html><html${dark ? ' class="inv"' : ''}><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:${images ? ' https:' : ''}; style-src 'unsafe-inline'; font-src data:">
-<style>html,body{margin:0;padding:0;background:#fff;color:#15232d;font:15px/1.5 'Golos Text','Segoe UI',Roboto,Arial,sans-serif;overflow-wrap:anywhere}
-body{padding:16px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0e5a8a}</style></head><body>${html}</body></html>`;
+<style>html{background:#fff;color:#15232d}html,body{margin:0;padding:0;font:15px/1.5 'Golos Text','Segoe UI',Roboto,Arial,sans-serif;overflow-wrap:anywhere}
+body{padding:16px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0e5a8a}
+html.inv{filter:invert(.92) hue-rotate(180deg)}
+html.inv img,html.inv video,html.inv picture,html.inv [style*="url(" i]{filter:invert(1) hue-rotate(180deg)}
+html.inv [style*="url(" i] img{filter:none}
+html.own{background:#141414;color:#e6e6e6}html.own a{color:#7fb6e6}
+@media print{html.inv{filter:none}html.own{background:#fff;color:#15232d}}</style></head><body>${html}</body></html>`;
   const fit = () => {
     const f = frame.current;
     const d = f?.contentDocument;
     if (!f || !d) return;
+    // Письмо уже тёмное — не перекрашивать (иначе оно станет светлым).
+    if (dark && darkDesign(d)) d.documentElement.className = 'own';
     f.style.height = `${d.documentElement.scrollHeight}px`;
     // Ссылки — в браузер, а не в рамку.
     d.addEventListener('click', (e) => {
@@ -106,7 +148,7 @@ body{padding:16px}img{max-width:100%;height:auto}table{max-width:100%}a{color:#0
     // Картинки догружаются — высота меняется.
     d.querySelectorAll('img').forEach((img) => img.addEventListener('load', () => (f.style.height = `${d.documentElement.scrollHeight}px`)));
   };
-  return <iframe ref={frame} className="letter-frame" title="Письмо" sandbox="allow-same-origin" srcDoc={doc} onLoad={fit} />;
+  return <iframe ref={frame} className={`letter-frame${dark ? ' dark' : ''}`} title="Письмо" sandbox="allow-same-origin" srcDoc={doc} onLoad={fit} />;
 }
 
 type Mode = 'reply' | 'all' | 'forward';
@@ -159,6 +201,8 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
   // Попросили показать картинки; без этого — по настройке (сразу, а в «Спаме» — по кнопке).
   const [images, setImages] = useState(false);
   const [auto] = useState(() => picturesMode() === 'auto');
+  // Тёмная тема и письма в ней тёмные (настройка «Вид»); у одного письма можно показать «как прислали».
+  const [asSent, setAsSent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snoozing, setSnoozing] = useState(false);
   // «Ещё»: непрочитанным, в папку, в спам; «В папку…» — выбор папки.
@@ -216,6 +260,9 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
   const markUnread = () => act(() => api.lettersAct([id], null, 'unread'), () => onGone(id, 'Письмо отмечено непрочитанным'));
   const saveEml = () => act(() => api.letterSave(id).then((path) => toast(`Сохранено: ${path}`)));
   const print = () => window.setTimeout(() => window.print(), 50);
+  // Письмо с оформлением в тёмной теме перекрашено — у него «Показать как прислали» (и обратно).
+  const darkLetter = !!l?.html && darkTheme() && letterLook() === 'dark';
+  const lookLabel = asSent ? 'Показать тёмным' : 'Показать как прислали';
   const spam = () => {
     if (!l || ['drafts', 'sent', 'trash'].includes(l.role)) return;
     const back = l.role === 'junk';
@@ -269,6 +316,11 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
                 <Icon name="move" size={18} /> В папку…
               </button>
             )}
+            {darkLetter && (
+              <button type="button" role="menuitem" onClick={() => setAsSent(!asSent)}>
+                <Icon name="eye" size={18} /> {lookLabel}
+              </button>
+            )}
             <button type="button" role="menuitem" onClick={saveEml}>
               <Icon name="download" size={18} /> Сохранить письмо (.eml)
             </button>
@@ -307,6 +359,7 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
           { label: l.flags.flagged ? 'Снять «Важное»' : 'Отметить важным', icon: 'star', off: busy, run: () => void flagToggle() },
           { label: 'Отметить непрочитанным', icon: 'mailunread', off: busy, run: markUnread },
           ...(l.role !== 'drafts' ? [{ label: 'В папку…', icon: 'move', off: busy, run: () => setMoving(true) }] : []),
+          ...(darkLetter ? [{ label: lookLabel, icon: 'eye', run: () => setAsSent(!asSent) }] : []),
           { label: 'Сохранить письмо (.eml)', icon: 'download', off: busy, run: saveEml },
           ...(isMobileApp ? [] : [{ label: 'Напечатать', icon: 'print', run: print }]),
           'sep',
@@ -406,7 +459,7 @@ function LetterBody({ id, single, pane, rev, onBack, onCompose, onGone, plans, o
             </div>
           )}
 
-          {l.html ? <Html html={l.html} images={images || (auto && l.role !== 'junk')} onMenu={bodyMenu} /> : <Text text={l.text} onMenu={bodyMenu} />}
+          {l.html ? <Html html={l.html} images={images || (auto && l.role !== 'junk')} dark={darkLetter && !asSent} onMenu={bodyMenu} /> : <Text text={l.text} onMenu={bodyMenu} />}
 
           {l.attachments.length > 0 && (
             <div className="folder-list">

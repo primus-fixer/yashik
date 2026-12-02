@@ -495,7 +495,8 @@ body.resizing iframe {
   color: var(--own);
 }
 
-/* HTML письма — на белом, как его задумал отправитель; высота — по содержимому. */
+/* HTML письма — на белом, как его задумал отправитель, а в тёмной теме (если письма в ней тёмные) —
+   перекрашенным на тёмном; высота — по содержимому. */
 
 .letter-frame {
   display: block;
@@ -504,6 +505,10 @@ body.resizing iframe {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: #ffffff;
+}
+
+.letter-frame.dark {
+  background: #141414;
 }
 
 .attach-row {
@@ -1397,6 +1402,10 @@ kbd {
   .app.wide .inner,
   .inner {
     padding: 0 !important;
+  }
+
+  .letter-frame {
+    background: #fff !important;
   }
 
   body {
