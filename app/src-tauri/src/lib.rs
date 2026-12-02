@@ -204,6 +204,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_yashik_mail::init())
+        // Обновления из выпусков на GitHub: на компьютере — плагин обновлений Tauri, на Android — установка APK.
+        .plugin(tauri_plugin_kit_update::init())
         .setup(|app| {
             letters::clean_opened(app.handle());
             let dir = app.path().app_data_dir()?;

@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { LockScreen, PinFlow, applyTheme, store, stored, type PinMode, type ThemeMode } from '@primus-fixer/kit/ui';
+import { LockScreen, PinFlow, UpdateNotice, applyTheme, store, stored, type PinMode, type ThemeMode } from '@primus-fixer/kit/ui';
 import { api, isMobileApp, LOCKED, message, type AccountView, type BoxFolder, type Draft, type LetterAction, type Later, type LockStatus, type MailStatus, type MessageRow } from './api';
 import { Icon, NAME, NAME_ACC } from './ui';
 import { folder, shownFolders, type FolderId } from './folders';
@@ -833,6 +833,8 @@ export default function App() {
       )}
       {keysOpen && !locked && <Keys onClose={() => setKeysOpen(false)} />}
       {creating && !locked && <NewFolder accounts={boxes} scope={scope} onClose={() => setCreating(false)} onDone={folderMade} />}
+      {/* «Доступна версия X — Обновить»: проверка при запуске и раз в 6 часов. */}
+      {!locked && <UpdateNotice api={api} />}
       {locked && lock && <LockScreen key={lockKey} status={lock} api={api} names={{ name: NAME, nameAcc: NAME_ACC }} onUnlocked={onUnlocked} />}
       {pinFlow && !locked && (
         <PinFlow
