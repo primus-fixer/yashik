@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { SCHEMES, store, type ThemeMode } from '@primus-fixer/kit/ui';
+import { SCHEMES, UpdateSection, store, type ThemeMode } from '@primus-fixer/kit/ui';
 import type { Nav, Reading } from '../App';
 import { api, inApp, isMobileApp, message, type About } from '../api';
 import Keys from './Keys';
@@ -194,6 +194,8 @@ export default function Settings({ scheme, setScheme, mode, setMode, nav, securi
       <CloudSection />
 
       <BackupSection toast={nav.toast} onRestored={onSynced} />
+
+      <UpdateSection api={api} />
 
       <Cut id="data" title="Данные">
         <p className="small muted">

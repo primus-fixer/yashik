@@ -3,9 +3,10 @@
 Почтовый клиент для Windows и Android: все ящики в одном месте — Яндекс, Gmail, Mail.ru и любой с IMAP, письма
 в зашифрованной базе на устройстве, без сторонних серверов. План и этапы — [docs/plan.md](docs/plan.md).
 
-Приложение на общем модуле [kit](https://github.com/primus-fixer/kit) 0.12.1: Tauri 2, React и Rust,
+Приложение на общем модуле [kit](https://github.com/primus-fixer/kit) 0.14.0: Tauri 2, React и Rust,
 Windows и Android. Из kit — вход по PIN-коду, отпечатку и Windows Hello, зашифрованная база с журналом
-записей, обмен по Wi‑Fi и через облако (Яндекс Диск, свой сервер WebDAV), общий интерфейс и сборки.
+записей, обмен по Wi‑Fi и через облако (Яндекс Диск, свой сервер WebDAV), трей, обновления из выпусков на
+GitHub, общий интерфейс и сборки.
 
 ## Устройство
 
@@ -64,6 +65,13 @@ YASHIK_PYMAP=/tmp/pymap/bin/pymap YASHIK_AIOSMTPD=/tmp/pymap/bin/python YASHIK_D
 нужны `ANDROID_KEYSTORE` (файл ключа в base64), `ANDROID_KEYSTORE_PASSWORD` и, если псевдоним ключа не
 `yashik`, `ANDROID_KEY_ALIAS`; без них собирается отладочный APK. Свою донастройку Android-проекта
 («Поделиться», виджеты, службы) приложение кладёт в `scripts/android-patch.sh` — её вызовет сборка.
+
+Версия сборки — «0.1» из `app/src-tauri/tauri.conf.json` и число коммитов (0.1.72, 0.1.73…): номер растёт с
+каждым слиянием сам. Каждая сборка из `main` выходит выпуском на GitHub (`v<версия>`: установщики, APK и
+`latest.json`), и «Ящик» сам предлагает «Доступна версия X — Обновить» — при запуске и раз в 6 часов, а также
+в «Настройки → Обновления». Установщики для Windows подписывает ключ обновлений — секреты
+`TAURI_SIGNING_PRIVATE_KEY` и `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (открытый ключ — `plugins.updater` в
+`tauri.conf.json`); без них на компьютере обновление ставится только установщиком вручную.
 
 ## Иконка
 
